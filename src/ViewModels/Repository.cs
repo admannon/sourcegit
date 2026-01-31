@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -2131,6 +2131,12 @@ namespace SourceGit.ViewModels
 
             IsAutoFetching = false;
             log?.Complete();
+        }
+
+        public T ConfigureCommand<T>(T cmd) where T : Commands.Command
+        {
+            cmd.Repository = this;
+            return cmd;
         }
 
         private readonly string _gitCommonDir = null;

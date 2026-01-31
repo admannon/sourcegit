@@ -60,6 +60,12 @@ namespace SourceGit.Models
             set;
         } = [];
 
+        public string GitExecutableOverride
+        {
+            get;
+            set;
+        } = string.Empty;
+
         public static RepositorySettings Get(string gitCommonDir)
         {
             var fileInfo = new FileInfo(Path.Combine(gitCommonDir, "sourcegit.settings"));

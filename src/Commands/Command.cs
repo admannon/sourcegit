@@ -32,6 +32,7 @@ namespace SourceGit.Commands
         public EditorType Editor { get; set; } = EditorType.CoreEditor;
         public string SSHKey { get; set; } = string.Empty;
         public string Args { get; set; } = string.Empty;
+        public Models.IRepository Repository { get; set; } = null;
 
         // Only used in `ExecAsync` mode.
         public CancellationToken CancellationToken { get; set; } = CancellationToken.None;
@@ -174,14 +175,19 @@ namespace SourceGit.Commands
             var useSetSid = CancellationToken.CanBeCanceled && Native.OS.SupportSetSid();
             var selfExecFile = Environment.ProcessPath;
 
+            // Determine which git executable to use - check repository override first
+            string gitExecutable = Native.OS.GitExecutable;
+            if (Repository?.Settings != null && !string.IsNullOrEmpty(Repository.Settings.GitExecutableOverride))
+                gitExecutable = Repository.Settings.GitExecutableOverride;
+
             // Check if we're using WSL git on Windows
-            bool useWSL = OperatingSystem.IsWindows() && Native.OS.IsUsingWSLGit;
+            bool useWSL = OperatingSystem.IsWindows() && IsWSLGitExecutable(gitExecutable);
             string wslDistro = null;
             string wslWorkingDir = null;
 
             if (useWSL)
             {
-                var (distro, _) = Native.OS.GetWSLGitInfo();
+                var (distro, _) = ParseWSLGitInfo(gitExecutable);
                 wslDistro = distro;
 
                 if (!string.IsNullOrEmpty(WorkingDirectory))
@@ -207,7 +213,7 @@ namespace SourceGit.Commands
             }
             else if (useSetSid)
             {
-                builder.Append(Native.OS.GitExecutable.Quoted()).Append(' ');
+                builder.Append(gitExecutable.Quoted()).Append(' ');
             }
 
             builder
@@ -233,7 +239,7 @@ namespace SourceGit.Commands
             builder.Append(Args);
 
             var start = new ProcessStartInfo();
-            start.FileName = useWSL ? "wsl.exe" : (useSetSid ? Native.OS.GetSetSidExecutable() : Native.OS.GitExecutable);
+            start.FileName = useWSL ? "wsl.exe" : (useSetSid ? Native.OS.GetSetSidExecutable() : gitExecutable);
             start.Arguments = builder.ToString();
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
@@ -307,6 +313,24 @@ namespace SourceGit.Commands
         private class CapturedProcess
         {
             public Process Process { get; set; } = null;
+        }
+
+        private static bool IsWSLGitExecutable(string gitPath)
+        {
+            return !string.IsNullOrEmpty(gitPath) && gitPath.StartsWith("wsl:", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static (string distro, string gitPath) ParseWSLGitInfo(string gitExecutable)
+        {
+            if (string.IsNullOrEmpty(gitExecutable) || !gitExecutable.StartsWith("wsl:", StringComparison.OrdinalIgnoreCase))
+                return (null, null);
+
+            // Format: wsl:distro:/path/to/git
+            var parts = gitExecutable.Split(':', 3);
+            if (parts.Length == 3)
+                return (parts[1], parts[2]);
+
+            return (null, null);
         }
 
         [GeneratedRegex(@"\d+%")]
