@@ -172,10 +172,42 @@ namespace SourceGit.Commands
         {
             var useSetSid = CancellationToken.CanBeCanceled && Native.OS.SupportSetSid();
             var selfExecFile = Environment.ProcessPath;
+
+            // Check if we're using WSL git on Windows
+            bool useWSL = OperatingSystem.IsWindows() && Native.OS.IsUsingWSLGit;
+            string wslDistro = null;
+            string wslWorkingDir = null;
+
+            if (useWSL)
+            {
+                var (distro, _) = Native.OS.GetWSLGitInfo();
+                wslDistro = distro;
+
+                if (!string.IsNullOrEmpty(WorkingDirectory))
+                {
+                    if (Native.WSL.IsWSLPath(WorkingDirectory) || Path.IsPathRooted(WorkingDirectory))
+                        wslWorkingDir = Native.WSL.ConvertWindowsPathToWSL(WorkingDirectory, distro);
+                    else
+                        wslWorkingDir = WorkingDirectory;
+                }
+            }
+
             var builder = new StringBuilder(2048);
 
-            if (useSetSid)
+            if (useWSL)
+            {
+                if (!string.IsNullOrEmpty(wslDistro))
+                    builder.Append($"-d {wslDistro} ");
+
+                if (!string.IsNullOrEmpty(wslWorkingDir))
+                    builder.Append($"cd '{wslWorkingDir}' && ");
+
+                builder.Append("git ");
+            }
+            else if (useSetSid)
+            {
                 builder.Append(Native.OS.GitExecutable.Quoted()).Append(' ');
+            }
 
             builder
                 .Append("--no-pager -c core.quotepath=off -c credential.helper=")
@@ -185,10 +217,12 @@ namespace SourceGit.Commands
             switch (Editor)
             {
                 case EditorType.CoreEditor:
-                    builder.Append($"""-c core.editor="\"{selfExecFile}\" --core-editor" """);
+                    var coreEditor = useWSL ? Native.WSL.ConvertWindowsPathToWSL(selfExecFile, wslDistro) : selfExecFile;
+                    builder.Append($"""-c core.editor="\"{coreEditor}\" --core-editor" """);
                     break;
                 case EditorType.RebaseEditor:
-                    builder.Append($"""-c core.editor="\"{selfExecFile}\" --rebase-message-editor" -c sequence.editor="\"{selfExecFile}\" --rebase-todo-editor" -c rebase.abbreviateCommands=true """);
+                    var rebaseEditor = useWSL ? Native.WSL.ConvertWindowsPathToWSL(selfExecFile, wslDistro) : selfExecFile;
+                    builder.Append($"""-c core.editor="\"{rebaseEditor}\" --rebase-message-editor" -c sequence.editor="\"{rebaseEditor}\" --rebase-todo-editor" -c rebase.abbreviateCommands=true """);
                     break;
                 default:
                     builder.Append("-c core.editor=true ");
@@ -198,7 +232,7 @@ namespace SourceGit.Commands
             builder.Append(Args);
 
             var start = new ProcessStartInfo();
-            start.FileName = useSetSid ? Native.OS.GetSetSidExecutable() : Native.OS.GitExecutable;
+            start.FileName = useWSL ? "wsl.exe" : (useSetSid ? Native.OS.GetSetSidExecutable() : Native.OS.GitExecutable);
             start.Arguments = builder.ToString();
             start.UseShellExecute = false;
             start.CreateNoWindow = true;
@@ -212,7 +246,8 @@ namespace SourceGit.Commands
             }
 
             // Force using this app as SSH askpass program
-            start.Environment.Add("SSH_ASKPASS", selfExecFile); // Can not use parameter here, because it invoked by SSH with `exec`
+            var askPass = useWSL ? Native.WSL.ConvertWindowsPathToWSL(selfExecFile, wslDistro) : selfExecFile;
+            start.Environment.Add("SSH_ASKPASS", askPass); // Can not use parameter here, because it invoked by SSH with `exec`
             start.Environment.Add("SSH_ASKPASS_REQUIRE", "prefer");
             start.Environment.Add("SOURCEGIT_LAUNCH_AS_ASKPASS", "TRUE");
             if (!OperatingSystem.IsLinux())
@@ -220,17 +255,20 @@ namespace SourceGit.Commands
 
             // If an SSH private key was provided, sets the environment.
             if (!start.Environment.ContainsKey("GIT_SSH_COMMAND") && !string.IsNullOrEmpty(SSHKey))
-                start.Environment.Add("GIT_SSH_COMMAND", $"ssh -i '{SSHKey}' -o AddKeysToAgent=yes");
+            {
+                var sshKey = useWSL ? Native.WSL.ConvertWindowsPathToWSL(SSHKey, wslDistro) : SSHKey;
+                start.Environment.Add("GIT_SSH_COMMAND", $"ssh -i '{sshKey}' -o AddKeysToAgent=yes");
+            }
 
             // Force the C locale on Unix, so that git's output (including fatal errors) can always be parsed.
-            if (!OperatingSystem.IsWindows())
+            if (!OperatingSystem.IsWindows() || useWSL)
             {
                 start.Environment.Add("LANG", "C");
                 start.Environment.Add("LC_ALL", "C");
             }
 
             // Working directory
-            if (!string.IsNullOrEmpty(WorkingDirectory))
+            if (!useWSL && !string.IsNullOrEmpty(WorkingDirectory))
                 start.WorkingDirectory = WorkingDirectory;
 
             return start;
