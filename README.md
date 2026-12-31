@@ -23,6 +23,7 @@
 ## Highlights
 
 * Supports Windows/macOS/Linux
+* WSL (Windows Subsystem for Linux) support with per-repository configuration - [Learn more](WSL_SUPPORT.md)
 * Opensource/Free
 * Fast
 * Català/Deutsch/Ελληνικά/English/Español/Français/עברית/Bahasa Indonesia/Italiano/Português (Brasil)/Українська/Русский/简体中文/繁體中文/日本語/தமிழ் (Tamil)/한국어

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -142,6 +142,70 @@ namespace SourceGit.Native
         {
             get;
             private set;
+        }
+
+        public readonly record struct GitTarget(
+            bool UseWsl,
+            string Distro,
+            string GitPath,
+            bool IsLocationDetected,
+            string DisplayName);
+
+        public static bool IsUsingWSLGit =>
+            OperatingSystem.IsWindows() && WSL.TryParseWslGitSpec(_gitExecutable, out _, out _);
+
+        public static (string distro, string gitPath) GetWSLGitInfo()
+        {
+            if (OperatingSystem.IsWindows() && WSL.TryParseWslGitSpec(_gitExecutable, out var distro, out var gitPath))
+                return (distro, gitPath);
+
+            return (null, null);
+        }
+
+        /// <summary>
+        /// Resolves which git executable to use using location-first precedence:
+        /// 1. Explicit per-repository override (if configured)
+        /// 2. Git installed in the repository's WSL distribution (when WorkingDirectory is a WSL UNC path)
+        /// 3. Global/host GitExecutable fallback
+        /// </summary>
+        public static GitTarget ResolveGitTarget(string workingDirectory, string repoOverride = null)
+        {
+            var effectiveOverride = !string.IsNullOrEmpty(repoOverride)
+                ? repoOverride
+                : Models.RepositorySettings.FindGitExecutableOverride(workingDirectory);
+
+            if (!string.IsNullOrEmpty(effectiveOverride))
+            {
+                if (OperatingSystem.IsWindows() && WSL.TryParseWslGitSpec(effectiveOverride, out var ovDistro, out var ovGit))
+                {
+                    var resolvedDistro = string.IsNullOrEmpty(ovDistro) ? WSL.DefaultDistro : ovDistro;
+                    var display = WSL.FormatWslGitSpec(resolvedDistro, ovGit);
+                    return new GitTarget(true, resolvedDistro, ovGit, false, display);
+                }
+
+                return new GitTarget(false, null, effectiveOverride, false, effectiveOverride);
+            }
+
+            if (OperatingSystem.IsWindows() &&
+                WSL.TryParseWslPath(workingDirectory, out var pathDistro, out _) &&
+                WSL.IsAvailable)
+            {
+                var locationGit = WSL.FindGitExecutable(pathDistro);
+                if (!string.IsNullOrEmpty(locationGit))
+                {
+                    var display = WSL.FormatWslGitSpec(pathDistro, locationGit);
+                    return new GitTarget(true, pathDistro, locationGit, true, display);
+                }
+            }
+
+            if (OperatingSystem.IsWindows() && WSL.TryParseWslGitSpec(_gitExecutable, out var cfgDistro, out var cfgGit))
+            {
+                var resolvedDistro = string.IsNullOrEmpty(cfgDistro) ? WSL.DefaultDistro : cfgDistro;
+                var display = WSL.FormatWslGitSpec(resolvedDistro, cfgGit);
+                return new GitTarget(true, resolvedDistro, cfgGit, false, display);
+            }
+
+            return new GitTarget(false, null, _gitExecutable, false, _gitExecutable);
         }
 
         static OS()
@@ -355,7 +419,43 @@ namespace SourceGit.Native
 
         private static void UpdateGitVersion()
         {
-            if (string.IsNullOrEmpty(_gitExecutable) || !File.Exists(_gitExecutable))
+            if (string.IsNullOrEmpty(_gitExecutable))
+            {
+                GitVersionString = string.Empty;
+                GitVersion = new Version(0, 0, 0);
+                return;
+            }
+
+            // Handle WSL git
+            if (OperatingSystem.IsWindows() && IsUsingWSLGit)
+            {
+                var (distro, gitPath) = GetWSLGitInfo();
+                var version = WSL.GetGitVersion(distro, gitPath);
+                if (!string.IsNullOrEmpty(version))
+                {
+                    GitVersionString = version.Trim();
+                    var match = REG_GIT_VERSION().Match(GitVersionString);
+                    if (match.Success)
+                    {
+                        var major = int.Parse(match.Groups[1].Value);
+                        var minor = int.Parse(match.Groups[2].Value);
+                        var build = int.Parse(match.Groups[3].Value);
+                        GitVersion = new Version(major, minor, build);
+                        GitVersionString = GitVersionString.Substring(11).Trim();
+                    }
+
+                    Task.Run(UpdateGitFlowVersion);
+                }
+                else
+                {
+                    GitVersionString = string.Empty;
+                    GitVersion = new Version(0, 0, 0);
+                    GitFlowVersion = Models.GitFlowVersion.None;
+                }
+                return;
+            }
+
+            if (!File.Exists(_gitExecutable))
             {
                 GitVersionString = string.Empty;
                 GitVersion = new Version(0, 0, 0);
@@ -404,6 +504,22 @@ namespace SourceGit.Native
 
         private static void UpdateGitFlowVersion()
         {
+            GitFlowVersion = Models.GitFlowVersion.None;
+
+            if (OperatingSystem.IsWindows() && IsUsingWSLGit)
+            {
+                var (distro, gitPath) = GetWSLGitInfo();
+                var wslFlow = WSL.GetGitFlowVersion(distro, gitPath);
+                if (!string.IsNullOrWhiteSpace(wslFlow))
+                {
+                    if (wslFlow.Contains("git-flow-next", StringComparison.Ordinal))
+                        GitFlowVersion = Models.GitFlowVersion.Next;
+                    else
+                        GitFlowVersion = Models.GitFlowVersion.Legacy;
+                }
+                return;
+            }
+
             var start = new ProcessStartInfo();
             start.FileName = _gitExecutable;
             start.Arguments = "flow version";
@@ -413,8 +529,6 @@ namespace SourceGit.Native
             start.RedirectStandardError = true;
             start.StandardOutputEncoding = Encoding.UTF8;
             start.StandardErrorEncoding = Encoding.UTF8;
-
-            GitFlowVersion = Models.GitFlowVersion.None;
 
             try
             {

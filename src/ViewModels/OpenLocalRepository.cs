@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
 using System.IO;
@@ -64,8 +64,9 @@ namespace SourceGit.ViewModels
                 {
                     var normalizedParentFolder = new DirectoryInfo(RepoPath).Parent!.FullName.Replace('\\', '/').TrimEnd('/') + "/";
                     var normalizedDefaultCloneDir = defaultCloneDir.Replace('\\', '/').TrimEnd('/') + "/";
+                    var comparison = OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
                     if (normalizedParentFolder.Length > normalizedDefaultCloneDir.Length &&
-                        normalizedParentFolder.StartsWith(normalizedDefaultCloneDir, StringComparison.Ordinal))
+                        normalizedParentFolder.StartsWith(normalizedDefaultCloneDir, comparison))
                     {
                         var relativePath = normalizedParentFolder.Substring(normalizedDefaultCloneDir.Length);
                         parent = Preferences.Instance.FindOrCreateGroupRecursive(relativePath.TrimEnd('/'));

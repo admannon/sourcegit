@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -549,7 +549,14 @@ namespace SourceGit.ViewModels
             }
 
             _settings = Models.RepositorySettings.Get(_gitCommonDir);
+            Models.RepositorySettings.RegisterWorkingDirectory(FullPath, _settings);
             _uiStates = Models.RepositoryUIStates.Load(GitDir);
+        }
+
+        public void OnWindowActivated()
+        {
+            if (_watcher is { IsWslWatcher: true })
+                _watcher.RequestRefreshIfNeeded();
         }
 
         public void Open()
@@ -597,6 +604,7 @@ namespace SourceGit.ViewModels
                 _cancellationRefreshStashes.Cancel();
 
             _watcher?.Dispose();
+            Native.WSL.TerminateProcessesForPath(FullPath);
             _autoFetchTimer.Dispose();
         }
 
@@ -2131,6 +2139,12 @@ namespace SourceGit.ViewModels
 
             IsAutoFetching = false;
             log?.Complete();
+        }
+
+        public T ConfigureCommand<T>(T cmd) where T : Commands.Command
+        {
+            cmd.Repository = this;
+            return cmd;
         }
 
         private readonly string _gitCommonDir = null;

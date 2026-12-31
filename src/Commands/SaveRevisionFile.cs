@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
@@ -27,16 +27,7 @@ namespace SourceGit.Commands
 
         private static async Task ExecCmdAsync(string repo, string args, string outputFile, Stream input = null)
         {
-            var starter = new ProcessStartInfo();
-            starter.WorkingDirectory = repo;
-            starter.FileName = Native.OS.GitExecutable;
-            starter.Arguments = args;
-            starter.UseShellExecute = false;
-            starter.CreateNoWindow = true;
-            starter.WindowStyle = ProcessWindowStyle.Hidden;
-            starter.RedirectStandardInput = true;
-            starter.RedirectStandardOutput = true;
-            starter.RedirectStandardError = true;
+            var starter = Command.CreateRawGitStartInfo(repo, args, redirectInput: input != null, redirectOutput: true, redirectError: true);
 
             await using (var sw = File.Create(outputFile))
             {
@@ -48,6 +39,7 @@ namespace SourceGit.Commands
                     {
                         var inputString = await new StreamReader(input).ReadToEndAsync().ConfigureAwait(false);
                         await proc.StandardInput.WriteAsync(inputString).ConfigureAwait(false);
+                        proc.StandardInput.Close();
                     }
 
                     await proc.StandardOutput.BaseStream.CopyToAsync(sw).ConfigureAwait(false);

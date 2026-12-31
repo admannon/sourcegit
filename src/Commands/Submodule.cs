@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
 
@@ -14,7 +14,8 @@ namespace SourceGit.Commands
 
         public async Task<bool> AddAsync(string url, string relativePath, bool recursive)
         {
-            Args = $"-c protocol.file.allow=always submodule add {url.Quoted()} {relativePath.Quoted()}";
+            var resolvedUrl = Native.WSL.IsLocalFilePath(url) ? ToGitPath(url) : url;
+            Args = $"-c protocol.file.allow=always submodule add {resolvedUrl.Quoted()} {relativePath.Quoted()}";
 
             var succ = await ExecAsync().ConfigureAwait(false);
             if (!succ)
@@ -29,7 +30,8 @@ namespace SourceGit.Commands
 
         public async Task<bool> SetURLAsync(string path, string url)
         {
-            Args = $"submodule set-url -- {path.Quoted()} {url.Quoted()}";
+            var resolvedUrl = Native.WSL.IsLocalFilePath(url) ? ToGitPath(url) : url;
+            Args = $"submodule set-url -- {path.Quoted()} {resolvedUrl.Quoted()}";
             return await ExecAsync().ConfigureAwait(false);
         }
 

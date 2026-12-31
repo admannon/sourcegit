@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -172,6 +172,40 @@ namespace SourceGit.Native
         public void OpenTerminal(string workdir, string args)
         {
             var startInfo = new ProcessStartInfo();
+
+            if (WSL.TryParseWslPath(workdir, out var distro, out var linuxPath) && WSL.IsAvailable)
+            {
+                var termName = Path.GetFileName(OS.ShellOrTerminal ?? string.Empty);
+                if (termName.Equals("wt.exe", StringComparison.OrdinalIgnoreCase))
+                {
+                    startInfo.FileName = OS.ShellOrTerminal;
+                    startInfo.ArgumentList.Add("new-tab");
+                    startInfo.ArgumentList.Add("wsl.exe");
+                    startInfo.ArgumentList.Add("-d");
+                    startInfo.ArgumentList.Add(distro);
+                    startInfo.ArgumentList.Add("--cd");
+                    startInfo.ArgumentList.Add(linuxPath);
+                }
+                else
+                {
+                    startInfo.FileName = "wsl.exe";
+                    startInfo.ArgumentList.Add("-d");
+                    startInfo.ArgumentList.Add(distro);
+                    startInfo.ArgumentList.Add("--cd");
+                    startInfo.ArgumentList.Add(linuxPath);
+                }
+
+                try
+                {
+                    Process.Start(startInfo);
+                }
+                catch (Exception e)
+                {
+                    Models.Notification.Send(workdir, $"Failed to start WSL terminal for '{distro}'. Reason: {e.Message}", true);
+                }
+                return;
+            }
+
             startInfo.WorkingDirectory = workdir;
             startInfo.FileName = OS.ShellOrTerminal;
             startInfo.Arguments = args;
@@ -188,6 +222,9 @@ namespace SourceGit.Native
 
         public void OpenInFileManager(string path)
         {
+            if (WSL.IsWSLPath(path))
+                path = path.Replace('/', '\\');
+
             if (File.Exists(path))
             {
                 var pidl = ILCreateFromPathW(new FileInfo(path).FullName);
@@ -224,6 +261,16 @@ namespace SourceGit.Native
 
         public void OpenWithDefaultEditor(string file)
         {
+            if (WSL.IsWSLPath(file))
+            {
+                var wslFile = file.Replace('/', '\\');
+                Process.Start(new ProcessStartInfo(wslFile)
+                {
+                    UseShellExecute = true,
+                });
+                return;
+            }
+
             var info = new FileInfo(file);
             var start = new ProcessStartInfo("cmd", $"""/c start "" {info.FullName.Quoted()}""");
             start.CreateNoWindow = true;

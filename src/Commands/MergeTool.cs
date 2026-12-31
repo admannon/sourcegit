@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Threading.Tasks;
 
 namespace SourceGit.Commands
@@ -31,7 +31,9 @@ namespace SourceGit.Commands
             }
             else
             {
-                var cmd = $"{tool.Exec.Quoted()} {tool.Cmd}";
+                var cmd = IsUsingWslForCommand()
+                    ? Native.WSL.BuildExternalToolWslCmd(ToGitPath(tool.Exec), tool.Cmd)
+                    : $"{tool.Exec.Quoted()} {tool.Cmd}";
                 Args = $"-c mergetool.sourcegit.cmd={cmd.Quoted()} -c mergetool.writeToTemp=true -c mergetool.keepBackup=false -c mergetool.trustExitCode=true mergetool --tool=sourcegit {_file}";
             }
 

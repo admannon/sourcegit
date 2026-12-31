@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 
@@ -86,6 +86,30 @@ namespace SourceGit.ViewModels
                     _repo.Settings.ConventionalTypesOverride = value;
                     OnPropertyChanged();
                 }
+            }
+        }
+
+        public string GitExecutableOverride
+        {
+            get => _repo.Settings.GitExecutableOverride;
+            set
+            {
+                if (_repo.Settings.GitExecutableOverride != value)
+                {
+                    _repo.Settings.GitExecutableOverride = value;
+                    Models.RepositorySettings.RegisterWorkingDirectory(_repo.FullPath, _repo.Settings);
+                    OnPropertyChanged();
+                    OnPropertyChanged(nameof(EffectiveGitExecutable));
+                }
+            }
+        }
+
+        public string EffectiveGitExecutable
+        {
+            get
+            {
+                var target = Native.OS.ResolveGitTarget(_repo.FullPath, _repo.Settings.GitExecutableOverride);
+                return target.DisplayName;
             }
         }
 

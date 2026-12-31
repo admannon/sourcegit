@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading.Tasks;
@@ -59,14 +59,9 @@ namespace SourceGit.ViewModels
         {
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                try
-                {
-                    Dispatcher.UIThread.Invoke(() => AppendLine(line));
-                }
-                catch (TaskCanceledException)
-                {
-                    // Pending UI updates are canceled when the application exits.
-                }
+                // Use Post so stdout/stderr reader threads cannot deadlock against a busy UI thread;
+                // Avalonia's dispatcher preserves FIFO order so lines stay strictly before Complete().
+                Dispatcher.UIThread.Post(() => AppendLine(line));
             }
             else
             {
@@ -85,15 +80,7 @@ namespace SourceGit.ViewModels
         {
             if (!Dispatcher.UIThread.CheckAccess())
             {
-                try
-                {
-                    Dispatcher.UIThread.Invoke(Complete);
-                }
-                catch (TaskCanceledException)
-                {
-                    // Pending UI updates are canceled when the application exits.
-                }
-
+                Dispatcher.UIThread.Post(Complete);
                 return;
             }
 

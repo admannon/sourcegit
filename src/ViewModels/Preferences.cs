@@ -356,6 +356,38 @@ namespace SourceGit.ViewModels
             set => SetProperty(ref _gitDefaultCloneDir, value);
         }
 
+        public bool EnableWSL
+        {
+            get => _enableWSL;
+            set
+            {
+                if (SetProperty(ref _enableWSL, value) && !_isLoading)
+                {
+                    if (OperatingSystem.IsWindows())
+                    {
+                        PrepareGit();
+                        OnPropertyChanged(nameof(GitInstallPath));
+                    }
+                }
+            }
+        }
+
+        public string WSLDistribution
+        {
+            get => _wslDistribution;
+            set
+            {
+                if (SetProperty(ref _wslDistribution, value) && !_isLoading)
+                {
+                    if (OperatingSystem.IsWindows() && _enableWSL)
+                    {
+                        PrepareGit();
+                        OnPropertyChanged(nameof(GitInstallPath));
+                    }
+                }
+            }
+        }
+
         public bool UseLibsecretInsteadOfGCM
         {
             get => Native.OS.CredentialHelper.Equals("libsecret", StringComparison.Ordinal);
@@ -512,7 +544,13 @@ namespace SourceGit.ViewModels
         public bool IsGitConfigured()
         {
             var path = GitInstallPath;
-            return !string.IsNullOrEmpty(path) && File.Exists(path);
+            if (string.IsNullOrEmpty(path))
+                return false;
+
+            if (OperatingSystem.IsWindows() && Native.WSL.TryParseWslGitSpec(path, out _, out _))
+                return Native.WSL.IsAvailable;
+
+            return File.Exists(path);
         }
 
         public bool ShouldCheck4UpdateOnStartup()
@@ -674,9 +712,25 @@ namespace SourceGit.ViewModels
 
         private void PrepareGit()
         {
+            // If WSL is enabled on Windows, try to use WSL git
+            if (OperatingSystem.IsWindows() && _enableWSL && Native.WSL.IsAvailable)
+            {
+                var distro = !string.IsNullOrEmpty(_wslDistribution) ? _wslDistribution : Native.WSL.DefaultDistro;
+                var wslGit = Native.WSL.FindGitExecutable(distro);
+                if (!string.IsNullOrEmpty(wslGit))
+                {
+                    GitInstallPath = Native.WSL.FormatWslGitSpec(distro, wslGit);
+                    return;
+                }
+            }
+
             var path = Native.OS.GitExecutable;
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            if (string.IsNullOrEmpty(path) ||
+                (OperatingSystem.IsWindows() && Native.WSL.TryParseWslGitSpec(path, out _, out _)) ||
+                !File.Exists(path))
+            {
                 GitInstallPath = Native.OS.FindGitExecutable();
+            }
         }
 
         private void PrepareShellOrTerminal()
@@ -866,6 +920,8 @@ namespace SourceGit.ViewModels
         private Models.ChangeViewMode _changeViewMode = Models.ChangeViewMode.List;
 
         private string _gitDefaultCloneDir = string.Empty;
+        private bool _enableWSL = false;
+        private string _wslDistribution = string.Empty;
         private int _shellOrTerminalType = -1;
     }
 }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -83,11 +83,44 @@ namespace SourceGit.ViewModels
             var rootDir = new DirectoryInfo(selectedDir);
             var found = new List<string>();
 
-            await GetUnmanagedRepositoriesAsync(rootDir, found, new EnumerationOptions()
+            List<(string Path, bool IsBare)> wslResults = null;
+            if (OperatingSystem.IsWindows() && Native.WSL.IsWSLPath(selectedDir))
+                wslResults = await Task.Run(() => OperatingSystem.IsWindows() ? Native.WSL.ScanRepositories(selectedDir, maxDepth: 6) : null);
+
+            if (wslResults != null)
             {
-                AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
-                IgnoreInaccessible = true,
-            });
+                foreach (var (repoPath, isBare) in wslResults)
+                {
+                    if (IsManaged(repoPath))
+                        continue;
+
+                    if (isBare)
+                    {
+                        found.Add(repoPath);
+                        continue;
+                    }
+
+                    var test = await new Commands.QueryRepositoryRootPath(repoPath).GetResultAsync();
+                    if (test.IsSuccess && !string.IsNullOrEmpty(test.StdOut))
+                    {
+                        var normalized = test.StdOut.Trim().Replace('\\', '/').TrimEnd('/');
+                        if (!IsManaged(normalized))
+                            found.Add(normalized);
+                    }
+                    else if (Models.SafeDirectories.IsUntrustedRepository(test.StdErr))
+                    {
+                        _untrusted++;
+                    }
+                }
+            }
+            else
+            {
+                await GetUnmanagedRepositoriesAsync(rootDir, found, new EnumerationOptions()
+                {
+                    AttributesToSkip = FileAttributes.Hidden | FileAttributes.System,
+                    IgnoreInaccessible = true,
+                });
+            }
 
             // Make sure this task takes at least 0.5s to avoid the popup panel disappearing too quickly.
             await minDelay;
