@@ -549,7 +549,14 @@ namespace SourceGit.ViewModels
             }
 
             _settings = Models.RepositorySettings.Get(_gitCommonDir);
+            Models.RepositorySettings.RegisterWorkingDirectory(FullPath, _settings);
             _uiStates = Models.RepositoryUIStates.Load(GitDir);
+        }
+
+        public void OnWindowActivated()
+        {
+            if (_watcher is { IsWslWatcher: true })
+                _watcher.RequestRefreshIfNeeded();
         }
 
         public void Open()

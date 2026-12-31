@@ -544,7 +544,13 @@ namespace SourceGit.ViewModels
         public bool IsGitConfigured()
         {
             var path = GitInstallPath;
-            return !string.IsNullOrEmpty(path) && File.Exists(path);
+            if (string.IsNullOrEmpty(path))
+                return false;
+
+            if (OperatingSystem.IsWindows() && Native.WSL.TryParseWslGitSpec(path, out _, out _))
+                return Native.WSL.IsAvailable;
+
+            return File.Exists(path);
         }
 
         public bool ShouldCheck4UpdateOnStartup()
@@ -709,23 +715,22 @@ namespace SourceGit.ViewModels
             // If WSL is enabled on Windows, try to use WSL git
             if (OperatingSystem.IsWindows() && _enableWSL && Native.WSL.IsAvailable)
             {
-                var wslGit = Native.WSL.FindGitExecutable(_wslDistribution);
+                var distro = !string.IsNullOrEmpty(_wslDistribution) ? _wslDistribution : Native.WSL.DefaultDistro;
+                var wslGit = Native.WSL.FindGitExecutable(distro);
                 if (!string.IsNullOrEmpty(wslGit))
                 {
-                    // Determine distribution name
-                    var distro = !string.IsNullOrEmpty(_wslDistribution) ? _wslDistribution : Native.WSL.DefaultDistro;
-                    if (string.IsNullOrEmpty(distro))
-                        distro = "Ubuntu"; // Fallback to Ubuntu if no distribution is found
-                    
-                    // Store marker that indicates we're using WSL git
-                    GitInstallPath = $"wsl:{distro}:{wslGit}";
+                    GitInstallPath = Native.WSL.FormatWslGitSpec(distro, wslGit);
                     return;
                 }
             }
 
             var path = Native.OS.GitExecutable;
-            if (string.IsNullOrEmpty(path) || !File.Exists(path))
+            if (string.IsNullOrEmpty(path) ||
+                (OperatingSystem.IsWindows() && Native.WSL.TryParseWslGitSpec(path, out _, out _)) ||
+                !File.Exists(path))
+            {
                 GitInstallPath = Native.OS.FindGitExecutable();
+            }
         }
 
         private void PrepareShellOrTerminal()

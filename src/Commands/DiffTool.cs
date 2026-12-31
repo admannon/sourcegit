@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 
 namespace SourceGit.Commands
@@ -30,7 +30,9 @@ namespace SourceGit.Commands
             }
             else
             {
-                var cmd = $"{tool.Exec.Quoted()} {tool.Cmd}";
+                var cmd = IsUsingWslForCommand()
+                    ? Native.WSL.BuildExternalToolWslCmd(ToGitPath(tool.Exec), tool.Cmd)
+                    : $"{tool.Exec.Quoted()} {tool.Cmd}";
                 Args = $"-c difftool.sourcegit.cmd={cmd.Quoted()} difftool --tool=sourcegit --no-prompt {_option}";
             }
 

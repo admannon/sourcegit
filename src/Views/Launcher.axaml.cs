@@ -103,6 +103,8 @@ namespace SourceGit.Views
             {
                 if (!IsActive && DataContext is ViewModels.Launcher { CommandPalette: { } } vm)
                     vm.CommandPalette = null;
+                else if (IsActive && DataContext is ViewModels.Launcher { ActivePage.Data: ViewModels.Repository activeRepo })
+                    activeRepo.OnWindowActivated();
             }
 
             if (OperatingSystem.IsMacOS() && WindowState != WindowState.FullScreen)

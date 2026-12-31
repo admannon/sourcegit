@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
@@ -239,6 +239,8 @@ namespace SourceGit.ViewModels
         {
             var repoPath = OperatingSystem.IsWindows() ? _repo.FullPath.Replace("/", "\\") : _repo.FullPath;
             org = org.Replace("${REPO}", repoPath);
+            if (OperatingSystem.IsWindows() && Native.WSL.TryParseWslPath(_repo.FullPath, out _, out var wslRepoPath))
+                org = org.Replace("${REPO_WSL}", wslRepoPath);
 
             if (Target is Models.Branch { IsDetachedHead: false } targetBranch)
                 org = org.Replace("${BRANCH}", targetBranch.Name).Replace("${BRANCH_FRIENDLY_NAME}", targetBranch.FriendlyName).Replace("${REMOTE}", targetBranch.Remote);

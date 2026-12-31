@@ -279,6 +279,20 @@ namespace SourceGit
         #endregion
 
         #region Launch Ways
+        private static string NormalizeCallbackPath(string rawPath)
+        {
+            var cleaned = (rawPath ?? string.Empty).Trim().Trim('\"').Trim();
+            if (OperatingSystem.IsWindows() &&
+                cleaned.StartsWith('/') &&
+                !cleaned.StartsWith("//", StringComparison.Ordinal))
+            {
+                var distro = Environment.GetEnvironmentVariable("SOURCEGIT_WSL_DISTRO");
+                return Native.WSL.ConvertWSLPathToWindows(cleaned, distro).Replace('\\', '/');
+            }
+
+            return cleaned.Replace('\\', '/');
+        }
+
         private static bool TryLaunchAsRebaseTodoEditor(string[] args, out int exitCode)
         {
             exitCode = -1;
@@ -286,7 +300,7 @@ namespace SourceGit
             if (args.Length <= 1 || !args[0].Equals("--rebase-todo-editor", StringComparison.Ordinal))
                 return false;
 
-            var file = args[1].Replace('\\', '/').Trim('\"').Trim();
+            var file = NormalizeCallbackPath(args[1]);
             var filename = Path.GetFileName(file);
             if (!filename.Equals("git-rebase-todo", StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -315,7 +329,7 @@ namespace SourceGit
 
             exitCode = 0;
 
-            var file = args[1].Replace('\\', '/').Trim('\"').Trim();
+            var file = NormalizeCallbackPath(args[1]);
             var filename = Path.GetFileName(file);
             if (!filename.Equals("COMMIT_EDITMSG", StringComparison.OrdinalIgnoreCase))
                 return true;
@@ -344,7 +358,7 @@ namespace SourceGit
             if (args is not { Length: > 1 } || !args[0].Equals("--history", StringComparison.Ordinal))
                 return false;
 
-            var fullPath = Path.GetFullPath(args[1].Replace('\\', '/').Trim('\"').Trim());
+            var fullPath = Path.GetFullPath(NormalizeCallbackPath(args[1]));
             var dir = Directory.Exists(fullPath) ? fullPath : Path.GetDirectoryName(fullPath);
 
             var test = new Commands.QueryRepositoryRootPath(dir).GetResult();
@@ -389,7 +403,7 @@ namespace SourceGit
             if (args is not { Length: > 1 } || !args[0].Equals("--blame", StringComparison.Ordinal))
                 return false;
 
-            var file = Path.GetFullPath(args[1].Replace('\\', '/').Trim('\"').Trim());
+            var file = Path.GetFullPath(NormalizeCallbackPath(args[1]));
             var dir = Path.GetDirectoryName(file);
 
             var test = new Commands.QueryRepositoryRootPath(dir).GetResult();
@@ -424,7 +438,7 @@ namespace SourceGit
             if (args is not { Length: > 1 } || !args[0].Equals("--core-editor", StringComparison.Ordinal))
                 return false;
 
-            var file = args[1].Replace('\\', '/').Trim('\"').Trim();
+            var file = NormalizeCallbackPath(args[1]);
             if (!File.Exists(file))
             {
                 desktop.Shutdown(-1);
@@ -463,7 +477,7 @@ namespace SourceGit
                 var arg = desktop.Args is { Length: > 0 } ? desktop.Args[0] : string.Empty;
                 if (!string.IsNullOrEmpty(arg))
                 {
-                    arg = arg.Replace('\\', '/').TrimEnd('/').Trim('\"').Trim();
+                    arg = NormalizeCallbackPath(arg).TrimEnd('/');
                     if (arg.Length > 0 && !Path.IsPathFullyQualified(arg))
                         arg = Path.GetFullPath(arg);
                 }
@@ -488,7 +502,7 @@ namespace SourceGit
             string startupRepo = null;
             if (desktop.Args is { Length: 1 })
             {
-                var arg = desktop.Args[0].Replace('\\', '/').TrimEnd('/').Trim('\"').Trim();
+                var arg = NormalizeCallbackPath(desktop.Args[0]).TrimEnd('/');
                 if (Directory.Exists(arg))
                     startupRepo = arg;
             }

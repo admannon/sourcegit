@@ -1,6 +1,8 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -29,6 +31,21 @@ namespace SourceGit.Models
             _repo = repo;
             _root = new DirectoryInfo(fullpath).FullName;
             _watchers = new List<FileSystemWatcher>();
+            _timer = new Timer(Tick, null, 100, 100);
+
+            // On Windows, FileSystemWatcher does not reliably receive Linux-side events on \\wsl.localhost / \\wsl$
+            // and re-arming it synchronously inside Error causes crash 0xC0000005 (#2977).
+            // Use a dedicated Linux-side watcher (inotifywait with lightweight polling fallback) instead.
+            if (OperatingSystem.IsWindows() &&
+                Native.WSL.TryParseWslPath(fullpath, out var distro, out var linuxRoot) &&
+                Native.WSL.IsAvailable)
+            {
+                _isWslWatcher = true;
+                var linuxGitDir = Native.WSL.ConvertWindowsPathToWSL(gitDir, distro);
+                _wslCts = new CancellationTokenSource();
+                _ = Task.Run(() => RunWslWatcherLoopAsync(distro, linuxRoot, linuxGitDir, _wslCts.Token));
+                return;
+            }
 
             var testGitDir = new DirectoryInfo(Path.Combine(fullpath, ".git")).FullName;
             var desiredDir = new DirectoryInfo(gitDir).FullName;
@@ -84,13 +101,14 @@ namespace SourceGit.Models
                 _watchers.Add(git);
             }
 
-            _timer = new Timer(Tick, null, 100, 100);
-
             // Starts filesystem watchers in another thread to avoid UI blocking
             Task.Run(() =>
             {
                 foreach (var watcher in _watchers)
                 {
+                    if (Volatile.Read(ref _disposed) != 0)
+                        return;
+
                     try
                     {
                         watcher.EnableRaisingEvents = true;
@@ -101,7 +119,8 @@ namespace SourceGit.Models
                         try
                         {
                             Thread.Sleep(500);
-                            watcher.EnableRaisingEvents = true;
+                            if (Volatile.Read(ref _disposed) == 0)
+                                watcher.EnableRaisingEvents = true;
                         }
                         catch
                         {
@@ -112,9 +131,28 @@ namespace SourceGit.Models
             });
         }
 
+        public bool IsWslWatcher => _isWslWatcher;
+
         public IDisposable Lock()
         {
             return new LockContext(this);
+        }
+
+        /// <summary>
+        /// Triggers a debounced refresh check (used e.g. when the application window regains focus for WSL repos).
+        /// </summary>
+        public void RequestRefreshIfNeeded()
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+                return;
+
+            var desired = DateTime.Now.AddMilliseconds(300).ToFileTime();
+            Interlocked.Exchange(ref _updateBranch, desired);
+            Interlocked.Exchange(ref _updateWC, desired);
+            Interlocked.Exchange(ref _updateTags, desired);
+            Interlocked.Exchange(ref _updateStashes, desired);
+            if (_repo.MayHaveSubmodules())
+                Interlocked.Exchange(ref _updateSubmodules, desired);
         }
 
         public void MarkBranchUpdated()
@@ -145,20 +183,197 @@ namespace SourceGit.Models
 
         public void Dispose()
         {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            try
+            {
+                _wslCts?.Cancel();
+            }
+            catch
+            {
+                // Ignore cancellation errors.
+            }
+
+            lock (_wslProcLock)
+            {
+                try
+                {
+                    if (_wslProc is { HasExited: false })
+                        _wslProc.Kill(true);
+                }
+                catch
+                {
+                    // Ignore kill errors.
+                }
+
+                _wslProc?.Dispose();
+                _wslProc = null;
+            }
+
+            _wslCts?.Dispose();
+            _wslCts = null;
+
             foreach (var watcher in _watchers)
             {
-                watcher.EnableRaisingEvents = false;
-                watcher.Dispose();
+                try
+                {
+                    watcher.EnableRaisingEvents = false;
+                    watcher.Dispose();
+                }
+                catch
+                {
+                    // Ignore dispose errors.
+                }
             }
 
             _watchers.Clear();
-            _timer.Dispose();
+            _timer?.Dispose();
             _timer = null;
+        }
+
+        private async Task RunWslWatcherLoopAsync(string distro, string linuxRoot, string linuxGitDir, CancellationToken token)
+        {
+            var script = Native.WSL.BuildWatcherScript(linuxRoot, linuxGitDir);
+            var normalizedRoot = linuxRoot.TrimEnd('/');
+            var normalizedGitDir = linuxGitDir.TrimEnd('/');
+
+            var retryDelayMs = 2000;
+            while (!token.IsCancellationRequested)
+            {
+                var start = new ProcessStartInfo
+                {
+                    FileName = "wsl.exe",
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8,
+                    StandardErrorEncoding = Encoding.UTF8,
+                };
+
+                foreach (var arg in Native.WSL.BuildWslProcessArgs(distro, null, "sh", ["-c", script]))
+                    start.ArgumentList.Add(arg);
+
+                try
+                {
+                    using var proc = new Process { StartInfo = start };
+                    lock (_wslProcLock)
+                    {
+                        if (token.IsCancellationRequested)
+                            return;
+
+                        _wslProc = proc;
+                    }
+
+                    if (!proc.Start())
+                        return;
+
+                    proc.ErrorDataReceived += (_, _) => { };
+                    proc.BeginErrorReadLine();
+
+                    var startedAt = DateTime.UtcNow;
+
+                    while (!token.IsCancellationRequested)
+                    {
+                        var line = await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false);
+                        if (line == null)
+                            break;
+
+                        HandleWslWatcherLine(line, normalizedRoot, normalizedGitDir);
+                    }
+
+                    if (DateTime.UtcNow - startedAt > TimeSpan.FromSeconds(30))
+                        retryDelayMs = 2000;
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch
+                {
+                    // Fall through to retry with backoff.
+                }
+                finally
+                {
+                    lock (_wslProcLock)
+                    {
+                        _wslProc = null;
+                    }
+                }
+
+                if (token.IsCancellationRequested)
+                    return;
+
+                try
+                {
+                    await Task.Delay(retryDelayMs, token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                retryDelayMs = Math.Min(retryDelayMs * 2, 30000);
+            }
+        }
+
+        private void HandleWslWatcherLine(string line, string normalizedRoot, string normalizedGitDir)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                return;
+
+            if (line.Equals("POLL:GIT", StringComparison.Ordinal))
+            {
+                var desired = DateTime.Now.AddMilliseconds(500).ToFileTime();
+                Interlocked.Exchange(ref _updateBranch, desired);
+                Interlocked.Exchange(ref _updateTags, desired);
+                Interlocked.Exchange(ref _updateStashes, desired);
+                if (_repo.MayHaveSubmodules())
+                    Interlocked.Exchange(ref _updateSubmodules, desired);
+                return;
+            }
+
+            if (line.Equals("POLL:WC", StringComparison.Ordinal))
+            {
+                Interlocked.Exchange(ref _updateWC, DateTime.Now.AddMilliseconds(500).ToFileTime());
+                return;
+            }
+
+            if (!line.StartsWith("PATH:", StringComparison.Ordinal))
+                return;
+
+            var changedPath = line[5..].Trim().Replace('\\', '/').TrimEnd('/');
+            if (string.IsNullOrEmpty(changedPath))
+                return;
+
+            if (changedPath.Equals(normalizedGitDir, StringComparison.Ordinal) ||
+                changedPath.Equals(normalizedRoot, StringComparison.Ordinal))
+                return;
+
+            if (changedPath.StartsWith(normalizedGitDir + "/", StringComparison.Ordinal))
+            {
+                var relGit = changedPath[(normalizedGitDir.Length + 1)..];
+                HandleGitDirFileChanged(relGit);
+                return;
+            }
+
+            if (changedPath.StartsWith(normalizedRoot + "/", StringComparison.Ordinal))
+            {
+                var rel = changedPath[(normalizedRoot.Length + 1)..];
+                if (rel.Equals(".git", StringComparison.Ordinal) || rel.EndsWith("/.git", StringComparison.Ordinal))
+                    return;
+
+                if (rel.StartsWith(".git/", StringComparison.Ordinal))
+                    HandleGitDirFileChanged(rel[5..]);
+                else
+                    HandleWorkingCopyFileChanged(rel, Path.Combine(_root, rel), isWslEvent: true);
+            }
         }
 
         private void Tick(object sender)
         {
-            if (Interlocked.Read(ref _lockCount) > 0)
+            if (Volatile.Read(ref _disposed) != 0 || Interlocked.Read(ref _lockCount) > 0)
                 return;
 
             var now = DateTime.Now.ToFileTime();
@@ -273,20 +488,32 @@ namespace SourceGit.Models
         /// </summary>
         private void OnWatcherError(object o, ErrorEventArgs e)
         {
-            // Try to re-arm the watcher. On Windows the underlying directory handle can be
-            // lost (directory renamed/recreated, removable drive hiccup), after which the
-            // watcher stops raising events permanently.
-            if (o is FileSystemWatcher watcher)
+            // Never toggle EnableRaisingEvents synchronously inside the Error callback:
+            // on Windows UNC/network paths it can recurse into an access violation (0xC0000005, #2977).
+            if (o is FileSystemWatcher watcher && Volatile.Read(ref _disposed) == 0 && Interlocked.CompareExchange(ref _rearming, 1, 0) == 0)
             {
-                try
+                _ = Task.Run(async () =>
                 {
-                    watcher.EnableRaisingEvents = false;
-                    watcher.EnableRaisingEvents = true;
-                }
-                catch
-                {
-                    // The watcher may be disposed or the path permanently gone.
-                }
+                    try
+                    {
+                        await Task.Delay(500).ConfigureAwait(false);
+                        if (Volatile.Read(ref _disposed) == 0)
+                        {
+                            watcher.EnableRaisingEvents = false;
+                            await Task.Delay(250).ConfigureAwait(false);
+                            if (Volatile.Read(ref _disposed) == 0)
+                                watcher.EnableRaisingEvents = true;
+                        }
+                    }
+                    catch
+                    {
+                        // The watcher may be disposed or the path permanently gone.
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _rearming, 0);
+                    }
+                });
             }
 
             var desired = DateTime.Now.AddSeconds(1).ToFileTime();
@@ -393,7 +620,7 @@ namespace SourceGit.Models
             }
         }
 
-        private void HandleWorkingCopyFileChanged(string name, string fullpath)
+        private void HandleWorkingCopyFileChanged(string name, string fullpath, bool isWslEvent = false)
         {
             if (name.StartsWith(".vs/", StringComparison.Ordinal))
                 return;
@@ -406,11 +633,18 @@ namespace SourceGit.Models
                 return;
             }
 
-            var dir = Directory.Exists(fullpath) ? fullpath : Path.GetDirectoryName(fullpath);
-            if (IsInSubmodule(dir))
+            if (_repo.MayHaveSubmodules() && !isWslEvent)
+            {
+                var dir = Directory.Exists(fullpath) ? fullpath : Path.GetDirectoryName(fullpath);
+                if (IsInSubmodule(dir))
+                {
+                    Interlocked.Exchange(ref _updateSubmodules, DateTime.Now.AddSeconds(1).ToFileTime());
+                    return;
+                }
+            }
+            else if (_repo.MayHaveSubmodules() && isWslEvent)
             {
                 Interlocked.Exchange(ref _updateSubmodules, DateTime.Now.AddSeconds(1).ToFileTime());
-                return;
             }
 
             Interlocked.Exchange(ref _updateWC, DateTime.Now.AddSeconds(1).ToFileTime());
@@ -429,9 +663,15 @@ namespace SourceGit.Models
 
         private readonly IRepository _repo;
         private readonly string _root;
+        private readonly bool _isWslWatcher;
         private List<FileSystemWatcher> _watchers;
         private Timer _timer;
+        private CancellationTokenSource _wslCts;
+        private Process _wslProc;
+        private readonly object _wslProcLock = new();
 
+        private int _disposed;
+        private int _rearming;
         private long _lockCount;
         private long _updateWC;
         private long _updateBranch;

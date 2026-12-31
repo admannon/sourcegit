@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
@@ -51,14 +51,12 @@ namespace SourceGit.Commands
 
         private static async Task<bool> ProcessSingleChangeAsync(string repo, Models.DiffOption opt, FileStream writer)
         {
-            var starter = new ProcessStartInfo();
-            starter.WorkingDirectory = repo;
-            starter.FileName = Native.OS.GitExecutable;
-            starter.Arguments = $"diff --no-color --no-ext-diff --ignore-cr-at-eol --unified=4 {opt}";
-            starter.UseShellExecute = false;
-            starter.CreateNoWindow = true;
-            starter.WindowStyle = ProcessWindowStyle.Hidden;
-            starter.RedirectStandardOutput = true;
+            var starter = Command.CreateRawGitStartInfo(
+                repo,
+                $"diff --no-color --no-ext-diff --ignore-cr-at-eol --unified=4 {opt}",
+                redirectInput: false,
+                redirectOutput: true,
+                redirectError: false);
 
             try
             {

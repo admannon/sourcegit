@@ -66,6 +66,53 @@ namespace SourceGit.Models
             set;
         } = string.Empty;
 
+        public static void RegisterWorkingDirectory(string workDir, RepositorySettings settings)
+        {
+            if (string.IsNullOrWhiteSpace(workDir) || settings == null)
+                return;
+
+            var key = NormalizeDirKey(workDir);
+            if (string.IsNullOrEmpty(settings.GitExecutableOverride))
+                _gitOverrideByWorkDir.TryRemove(key, out _);
+            else
+                _gitOverrideByWorkDir[key] = settings.GitExecutableOverride;
+        }
+
+        public static string FindGitExecutableOverride(string workDir)
+        {
+            if (string.IsNullOrWhiteSpace(workDir) || _gitOverrideByWorkDir.IsEmpty)
+                return null;
+
+            var normalized = NormalizeDirKey(workDir);
+            if (_gitOverrideByWorkDir.TryGetValue(normalized, out var exact))
+                return exact;
+
+            // Match commands executed in a subdirectory of a registered repository.
+            var bestLen = -1;
+            string bestOverride = null;
+            foreach (var kv in _gitOverrideByWorkDir)
+            {
+                if (normalized.Length > kv.Key.Length &&
+                    normalized[kv.Key.Length] == '/' &&
+                    normalized.StartsWith(kv.Key, OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase) &&
+                    kv.Key.Length > bestLen)
+                {
+                    bestLen = kv.Key.Length;
+                    bestOverride = kv.Value;
+                }
+            }
+
+            return bestOverride;
+        }
+
+        private static string NormalizeDirKey(string dir)
+        {
+            var normalized = dir.Replace('\\', '/').TrimEnd('/');
+            return OperatingSystem.IsLinux() ? normalized : normalized.ToLowerInvariant();
+        }
+
+        private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _gitOverrideByWorkDir = new();
+
         public static RepositorySettings Get(string gitCommonDir)
         {
             var fileInfo = new FileInfo(Path.Combine(gitCommonDir, "sourcegit.settings"));

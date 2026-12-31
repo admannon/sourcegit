@@ -84,12 +84,30 @@ If you use SSH keys for Git operations:
 
 ## How It Works
 
-When WSL support is enabled:
+SourceGit resolves which `git` executable to use with **location-first precedence**:
 
-1. SourceGit detects and uses `git` from your WSL distribution
-2. All Git commands are executed through `wsl.exe`
-3. Paths are automatically converted between Windows and WSL formats
-4. Environment variables are properly set for WSL context
+1. **Per-repository override** (if set in Repository → Configure → `Git Executable (Override)`)
+2. **Location-based WSL detection** (for repositories on `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...`, SourceGit checks whether `git` exists inside that distro and uses it automatically — even if global WSL mode is turned off)
+3. **Global / Host Git executable** fallback (from Preferences → GIT)
+
+When running against a WSL repository:
+
+1. Commands execute directly via `wsl.exe -d <distro> --cd <linux-path> --exec <linux-git-path> <args...>` (no shell wrapper string interpolation, preserving spaces, quotes, `$`, `%`, and UTF-8 characters).
+2. All direct git streaming commands (`QueryFileContent`, `SaveChangesAsPatch`, `SaveRevisionFile`, `UpdateIndexInfo`) share the same resolution path.
+3. Paths going into git (commit/tag temp files, `--pathspec-from-file`, patches, archive outputs, worktrees, local clone/submodule paths, `.issuetracker`) and paths coming back from git (`rev-parse`, `worktree list`) are automatically translated between Windows UNC/drive paths and Linux paths, respecting custom `[automount] root` settings in `/etc/wsl.conf`.
+4. **Live file watching**: Windows `FileSystemWatcher` is skipped on WSL UNC paths (preventing the `0xC0000005` crash in #2977). SourceGit uses `inotifywait` inside WSL when installed, falls back to a single persistent Linux-side polling loop otherwise, and also triggers a debounced refresh when the SourceGit window regains focus.
+5. **Authentication & credentials**:
+   - Probes and forwards a live `SSH_AUTH_SOCK` from the distro's interactive shell / standard socket paths.
+   - Forwards `SSH_ASKPASS` via `WSLENV` (`SSH_ASKPASS/p`), `SSH_ASKPASS_REQUIRE=prefer`, `SOURCEGIT_LAUNCH_AS_ASKPASS`, and `SOURCEGIT_WSL_DISTRO` (without overwriting WSLg `DISPLAY`).
+   - Preserves the distro's own `credential.helper` when configured, falling back to Windows Git Credential Manager otherwise.
+6. **GUI callbacks & external tools**:
+   - `--core-editor`, `--rebase-todo-editor`, `--rebase-message-editor`, `--history`, and `--blame` translate Linux paths back to UNC paths using `SOURCEGIT_WSL_DISTRO`.
+   - External diff/merge tools wrap `$LOCAL`, `$REMOTE`, `$BASE`, and `$MERGED` with `wslpath -w`.
+   - **Open in Terminal** launches `wsl.exe -d <distro> --cd <linux-path>` (in a Windows Terminal tab when `wt.exe` is selected).
+   - **Open in VS Code / Insiders / VSCodium / Cursor** uses `--remote wsl+<distro> <linux-path>`.
+   - **Open in File Manager** and **Open with Default Editor** normalize WSL UNC paths cleanly without `cmd.exe` UNC warnings.
+   - **Scan Repositories** runs a fast POSIX Linux-side `find` scan inside WSL before falling back to standard directory traversal.
+   - **Custom Actions** additionally support `${REPO_WSL}` alongside `${REPO}`.
 
 Example command transformation:
 ```
@@ -97,7 +115,7 @@ Example command transformation:
 git status
 
 # What actually runs:
-wsl.exe -d Ubuntu cd '/home/username/repo' && git --no-pager status
+wsl.exe -d Ubuntu --cd /home/username/repo --exec /usr/bin/git --no-pager -c core.quotepath=off ... status
 ```
 
 ## Troubleshooting
@@ -126,8 +144,7 @@ wsl.exe -d Ubuntu cd '/home/username/repo' && git --no-pager status
 
 **Solution**:
 - Store repositories in WSL filesystem (`/home/...`) rather than Windows filesystem (`/mnt/c/...`)
-- WSL2 has much better performance for Linux filesystem operations
-- Avoid accessing Windows files from WSL when possible
+- Install `inotify-tools` in WSL (`sudo apt install inotify-tools`) for instant file watching instead of the 2-second polling fallback
 
 ### SSH Keys Not Working
 
@@ -144,7 +161,10 @@ wsl.exe -d Ubuntu cd '/home/username/repo' && git --no-pager status
    - For best performance, store repositories in WSL filesystem: `/home/username/projects/`
    - Access them via: `\\wsl.localhost\Ubuntu\home\username\projects\`
 
-2. **Git Configuration**:
+2. **Install `inotify-tools`**:
+   - Enables instant, event-driven repository refresh inside WSL.
+
+3. **Git Configuration**:
    - Configure Git in WSL separately from Windows Git
    - Set user name and email in WSL: 
      ```bash
@@ -152,43 +172,26 @@ wsl.exe -d Ubuntu cd '/home/username/repo' && git --no-pager status
      git config --global user.email "your.email@example.com"
      ```
 
-3. **Line Endings**:
+4. **Line Endings**:
    - Set `core.autocrlf=input` in WSL to avoid line ending issues
    - SourceGit respects the Git configuration in WSL
 
-4. **Credential Storage**:
-   - Use Git credential helpers in WSL for storing credentials
-   - Example: `git config --global credential.helper store`
-
 ## Per-Repository Configuration
 
-Instead of enabling WSL globally, you can configure Git executable on a per-repository basis. This is useful when you have a mix of Windows and WSL repositories.
-
-### Using Per-Repository Settings
+You can override the auto-detected or global Git executable on a per-repository basis:
 
 1. Open the repository in SourceGit
 2. Click **⚙️ Configure** (or Repository → Configure)
 3. In the **GIT** tab, find **"Git Executable (Override)"**
-4. Enter the WSL git path in format: `wsl:Ubuntu:/usr/bin/git`
+4. Enter a path or WSL git spec in format: `wsl:Ubuntu:/usr/bin/git`
 5. Click **OK**
-
-This repository will now use WSL Git, while other repositories use the global setting (which could be Windows Git).
 
 **See [PER_REPOSITORY_GIT.md](PER_REPOSITORY_GIT.md) for complete documentation on per-repository configuration.**
 
-## Known Limitations
+## Notes
 
-- Interactive rebase editor might have limitations
-- Some Windows-specific tools may not work in WSL context
-- Credential managers might need separate configuration in WSL
-
-## Feedback and Issues
-
-If you encounter any issues with WSL support, please report them on the SourceGit GitHub repository with:
-- Your Windows version
-- WSL distribution and version
-- Git version in WSL
-- Detailed error messages or unexpected behavior
+- End-to-end execution of `wsl.exe`, WSLg/askpass dialogs, GCM prompts, and `wt.exe` requires Windows with WSL2 installed and configured.
+- Unit tests for path conversion, automount root parsing, argument splitting, `WSLENV` merging, distro parsing, error decoding, repo scanning scripts, and override lookup live in `tests/SourceGit.Tests`.
 
 ---
 

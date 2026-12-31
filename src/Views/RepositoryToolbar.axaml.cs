@@ -75,9 +75,20 @@ namespace SourceGit.Views
                         if (count == 0)
                             continue;
 
+                        var folderArgs = fullpath.Quoted();
+                        if (OperatingSystem.IsWindows() &&
+                            Native.WSL.TryParseWslPath(fullpath, out var wslDistro, out var wslLinuxPath) &&
+                            (dupTool.Name.Equals("Visual Studio Code", StringComparison.Ordinal) ||
+                             dupTool.Name.Equals("Visual Studio Code - Insiders", StringComparison.Ordinal) ||
+                             dupTool.Name.Equals("VSCodium", StringComparison.Ordinal) ||
+                             dupTool.Name.Equals("Cursor", StringComparison.Ordinal)))
+                        {
+                            folderArgs = $"--remote wsl+{wslDistro} {wslLinuxPath.Quoted()}";
+                        }
+
                         if (count == 1)
                         {
-                            var args = fullpath.Quoted();
+                            var args = folderArgs;
                             if (options is { Count: 1 })
                                 args = options[0].Args;
 
@@ -108,7 +119,7 @@ namespace SourceGit.Views
                                 open.Header = App.Text("Repository.OpenAsFolder");
                                 open.Click += (_, e) =>
                                 {
-                                    dupTool.Launch(fullpath.Quoted());
+                                    dupTool.Launch(folderArgs);
                                     e.Handled = true;
                                 };
                                 item.Items.Add(new MenuItem() { Header = "-" });

@@ -1,7 +1,9 @@
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -9,21 +11,45 @@ using System.Text.RegularExpressions;
 namespace SourceGit.Native
 {
     /// <summary>
-    /// WSL (Windows Subsystem for Linux) integration utilities
+    /// WSL (Windows Subsystem for Linux) integration utilities.
+    /// Pure path/argument/parsing helpers are cross-platform so they can be unit-tested on any OS;
+    /// process invocation helpers run only on Windows.
     /// </summary>
-    [SupportedOSPlatform("windows")]
     public static partial class WSL
     {
+        public readonly record struct CachedProbe<T>(bool Found, T Value, DateTime CheckedAtUtc);
+
         private static bool? _isWSLAvailable = null;
         private static string _defaultDistro = null;
+        private static readonly ConcurrentDictionary<string, CachedProbe<string>> _gitPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, CachedProbe<string>> _mountRootCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, CachedProbe<string>> _sshAuthSockCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, CachedProbe<bool>> _credentialHelperCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromSeconds(60);
 
         /// <summary>
-        /// Check if WSL is available on the system
+        /// Clears all cached WSL availability, distro, git path, mount root, and SSH agent probes.
+        /// </summary>
+        public static void ResetCaches()
+        {
+            _isWSLAvailable = null;
+            _defaultDistro = null;
+            _gitPathCache.Clear();
+            _mountRootCache.Clear();
+            _sshAuthSockCache.Clear();
+            _credentialHelperCache.Clear();
+        }
+
+        /// <summary>
+        /// Check if WSL is available on the system.
         /// </summary>
         public static bool IsAvailable
         {
             get
             {
+                if (!OperatingSystem.IsWindows())
+                    return false;
+
                 if (_isWSLAvailable.HasValue)
                     return _isWSLAvailable.Value;
 
@@ -33,12 +59,15 @@ namespace SourceGit.Native
         }
 
         /// <summary>
-        /// Get the default WSL distribution name
+        /// Get the default WSL distribution name.
         /// </summary>
         public static string DefaultDistro
         {
             get
             {
+                if (!OperatingSystem.IsWindows())
+                    return null;
+
                 if (_defaultDistro != null)
                     return _defaultDistro;
 
@@ -48,182 +77,739 @@ namespace SourceGit.Native
         }
 
         /// <summary>
-        /// Check if a path is a WSL path (starts with \\wsl$\ or \\wsl.localhost\)
+        /// Parses a WSL UNC path (\\wsl.localhost\distro\..., //wsl.localhost/distro/..., \\wsl$\distro\..., //wsl$/distro/...).
         /// </summary>
-        public static bool IsWSLPath(string path)
+        public static bool TryParseWslPath(string path, out string distro, out string linuxPath)
         {
-            if (string.IsNullOrEmpty(path))
+            distro = null;
+            linuxPath = null;
+
+            if (string.IsNullOrWhiteSpace(path))
                 return false;
 
-            return path.StartsWith(@"\\wsl$\", StringComparison.OrdinalIgnoreCase) ||
-                   path.StartsWith(@"\\wsl.localhost\", StringComparison.OrdinalIgnoreCase);
+            var normalized = path.Replace('\\', '/');
+            var match = REG_WSL_PATH().Match(normalized);
+            if (!match.Success)
+                return false;
+
+            distro = match.Groups[1].Value;
+            var rest = match.Groups[2].Value;
+            linuxPath = string.IsNullOrEmpty(rest) ? "/" : "/" + rest.TrimStart('/');
+            return !string.IsNullOrEmpty(distro);
         }
 
         /// <summary>
-        /// Convert a Windows path to WSL path format
+        /// Check if a path is a WSL UNC path (supports both forward and back slashes).
         /// </summary>
-        public static string ConvertWindowsPathToWSL(string windowsPath, string distro = null)
+        public static bool IsWSLPath(string path)
+        {
+            return TryParseWslPath(path, out _, out _);
+        }
+
+        /// <summary>
+        /// Parses a WSL git executable specification of the form `wsl:&lt;distro&gt;:&lt;path&gt;`.
+        /// </summary>
+        public static bool TryParseWslGitSpec(string spec, out string distro, out string gitPath)
+        {
+            distro = null;
+            gitPath = null;
+
+            if (string.IsNullOrWhiteSpace(spec) || !spec.StartsWith("wsl:", StringComparison.OrdinalIgnoreCase))
+                return false;
+
+            var parts = spec.Split(':', 3);
+            if (parts.Length < 2)
+                return false;
+
+            distro = parts[1].Trim();
+            gitPath = parts.Length == 3 && !string.IsNullOrWhiteSpace(parts[2]) ? parts[2].Trim() : "git";
+            return true;
+        }
+
+        /// <summary>
+        /// Formats a WSL git executable specification `wsl:&lt;distro&gt;:&lt;path&gt;`.
+        /// </summary>
+        public static string FormatWslGitSpec(string distro, string gitPath)
+        {
+            return $"wsl:{distro ?? string.Empty}:{(string.IsNullOrWhiteSpace(gitPath) ? "git" : gitPath.Trim())}";
+        }
+
+        /// <summary>
+        /// Normalizes an automount root (e.g. "/mnt" -> "/mnt/").
+        /// </summary>
+        public static string NormalizeMountRoot(string mountRoot)
+        {
+            if (string.IsNullOrWhiteSpace(mountRoot))
+                return "/mnt/";
+
+            var trimmed = mountRoot.Trim().Replace('\\', '/');
+            if (!trimmed.StartsWith('/'))
+                trimmed = "/" + trimmed;
+            if (!trimmed.EndsWith('/'))
+                trimmed += "/";
+            return trimmed;
+        }
+
+        /// <summary>
+        /// Parses `[automount] root = ...` from `/etc/wsl.conf` content.
+        /// </summary>
+        public static string ParseAutomountRoot(string wslConfContent)
+        {
+            if (string.IsNullOrWhiteSpace(wslConfContent))
+                return "/mnt/";
+
+            var inAutomount = false;
+            var lines = wslConfContent.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                if (line.Length == 0 || line.StartsWith('#') || line.StartsWith(';'))
+                    continue;
+
+                if (line.StartsWith('[') && line.EndsWith(']'))
+                {
+                    var section = line[1..^1].Trim();
+                    inAutomount = section.Equals("automount", StringComparison.OrdinalIgnoreCase);
+                    continue;
+                }
+
+                if (!inAutomount)
+                    continue;
+
+                var eqIdx = line.IndexOf('=');
+                if (eqIdx <= 0)
+                    continue;
+
+                var key = line[..eqIdx].Trim();
+                if (!key.Equals("root", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                var value = line[(eqIdx + 1)..].Trim().Trim('"', '\'');
+                return NormalizeMountRoot(value);
+            }
+
+            return "/mnt/";
+        }
+
+        /// <summary>
+        /// Convert a Windows or WSL UNC path to a Linux path inside WSL.
+        /// </summary>
+        public static string ConvertWindowsPathToWSL(string windowsPath, string distro = null, string mountRoot = null)
         {
             if (string.IsNullOrEmpty(windowsPath))
                 return windowsPath;
 
-            // If it's already a WSL path, extract the Linux portion
-            if (IsWSLPath(windowsPath))
-            {
-                // Format: \\wsl$\Ubuntu\home\user\... or \\wsl.localhost\Ubuntu\home\user\...
-                var match = REG_WSL_PATH().Match(windowsPath);
-                if (match.Success && match.Groups.Count >= 3)
-                {
-                    return "/" + match.Groups[2].Value.Replace('\\', '/');
-                }
-                return windowsPath;
-            }
+            if (TryParseWslPath(windowsPath, out _, out var wslLinuxPath))
+                return wslLinuxPath;
 
-            // Convert Windows drive path to WSL /mnt/ path
-            // Example: C:\Users\... -> /mnt/c/Users/...
-            if (windowsPath.Length >= 2 && windowsPath[1] == ':')
+            // Already a POSIX absolute path (not a //server UNC path)
+            if (windowsPath.StartsWith('/') && !windowsPath.StartsWith("//", StringComparison.Ordinal))
+                return windowsPath;
+
+            // Convert Windows drive path (e.g. C:\Users\... or C:/Users/...)
+            if (windowsPath.Length >= 2 && char.IsAsciiLetter(windowsPath[0]) && windowsPath[1] == ':')
             {
-                var driveLetter = char.ToLower(windowsPath[0], CultureInfo.InvariantCulture);
-                var pathPart = windowsPath.Substring(2).Replace('\\', '/');
-                return $"/mnt/{driveLetter}{pathPart}";
+                var resolvedRoot = mountRoot ?? (OperatingSystem.IsWindows() && !string.IsNullOrEmpty(distro) ? GetMountRoot(distro) : "/mnt/");
+                resolvedRoot = NormalizeMountRoot(resolvedRoot);
+
+                var driveLetter = char.ToLowerInvariant(windowsPath[0]);
+                var pathPart = windowsPath[2..].Replace('\\', '/');
+                if (string.IsNullOrEmpty(pathPart))
+                    return $"{resolvedRoot}{driveLetter}";
+
+                if (!pathPart.StartsWith('/'))
+                    pathPart = "/" + pathPart;
+
+                return $"{resolvedRoot}{driveLetter}{pathPart}";
             }
 
             return windowsPath;
         }
 
         /// <summary>
-        /// Convert a WSL path to Windows path format
+        /// Convert a WSL Linux path to a Windows path (drive path for automounted drives, otherwise \\wsl.localhost\&lt;distro&gt;\...).
         /// </summary>
-        public static string ConvertWSLPathToWindows(string wslPath, string distro = null)
+        public static string ConvertWSLPathToWindows(string wslPath, string distro = null, string mountRoot = null)
         {
             if (string.IsNullOrEmpty(wslPath))
                 return wslPath;
 
-            // If it's already a Windows-style WSL path, return as-is
             if (IsWSLPath(wslPath))
+                return wslPath.Replace('/', '\\');
+
+            // Already a Windows drive path
+            if (wslPath.Length >= 2 && char.IsAsciiLetter(wslPath[0]) && wslPath[1] == ':')
                 return wslPath;
 
-            var useDistro = distro ?? DefaultDistro;
-            if (string.IsNullOrEmpty(useDistro))
+            var useDistro = !string.IsNullOrWhiteSpace(distro) ? distro : (OperatingSystem.IsWindows() ? DefaultDistro : null);
+            if (string.IsNullOrWhiteSpace(useDistro))
                 useDistro = "Ubuntu";
 
-            // Convert /mnt/c/... style paths to C:\...
-            if (wslPath.StartsWith("/mnt/", StringComparison.OrdinalIgnoreCase) && wslPath.Length > 6)
+            var resolvedRoot = mountRoot ?? (OperatingSystem.IsWindows() ? GetMountRoot(useDistro) : "/mnt/");
+            resolvedRoot = NormalizeMountRoot(resolvedRoot);
+
+            // Convert <mountRoot><drive>[/...] -> <DRIVE>:\...
+            // Only match an exact single ASCII drive letter followed by '/' or end-of-string (avoids /mnt/foo -> F:\o!).
+            if (wslPath.StartsWith(resolvedRoot, StringComparison.OrdinalIgnoreCase) && wslPath.Length > resolvedRoot.Length)
             {
-                var driveLetter = char.ToUpper(wslPath[5], CultureInfo.InvariantCulture);
-                var pathPart = wslPath.Substring(6).Replace('/', '\\');
-                return $"{driveLetter}:{pathPart}";
+                var driveChar = wslPath[resolvedRoot.Length];
+                var nextIdx = resolvedRoot.Length + 1;
+                if (char.IsAsciiLetter(driveChar) && (nextIdx == wslPath.Length || wslPath[nextIdx] == '/'))
+                {
+                    var driveLetter = char.ToUpperInvariant(driveChar);
+                    var rest = nextIdx < wslPath.Length ? wslPath[nextIdx..].Replace('/', '\\') : "\\";
+                    return $"{driveLetter}:{rest}";
+                }
             }
 
-            // Convert Linux paths to \\wsl.localhost\distro\path format
-            if (wslPath.StartsWith("/"))
+            if (wslPath.StartsWith('/'))
             {
-                var pathPart = wslPath.Substring(1).Replace('/', '\\');
-                return $@"\\wsl.localhost\{useDistro}\{pathPart}";
+                var pathPart = wslPath.TrimStart('/').Replace('/', '\\');
+                return string.IsNullOrEmpty(pathPart)
+                    ? $@"\\wsl.localhost\{useDistro}"
+                    : $@"\\wsl.localhost\{useDistro}\{pathPart}";
             }
 
             return wslPath;
         }
 
         /// <summary>
-        /// Find git executable in WSL
+        /// Splits a pre-formatted command-line string (using SourceGit's double-quote escaping rules)
+        /// into discrete argv tokens suitable for ProcessStartInfo.ArgumentList.
+        /// Preserves literal $, %, backticks, single quotes, backslashes outside quotes, and UTF-8 characters.
         /// </summary>
+        public static List<string> SplitCommandLineArgs(string cmdLine)
+        {
+            var args = new List<string>();
+            if (string.IsNullOrEmpty(cmdLine))
+                return args;
+
+            var current = new StringBuilder();
+            var inQuotes = false;
+            var hasToken = false;
+
+            for (var i = 0; i < cmdLine.Length; i++)
+            {
+                var c = cmdLine[i];
+
+                if (inQuotes)
+                {
+                    if (c == '\\' && i + 1 < cmdLine.Length)
+                    {
+                        var next = cmdLine[i + 1];
+                        if (next == '"')
+                        {
+                            current.Append('"');
+                            i++;
+                            continue;
+                        }
+
+                        if (next == '\\')
+                        {
+                            var lookahead = i + 2;
+                            if (lookahead < cmdLine.Length && cmdLine[lookahead] == '"')
+                            {
+                                current.Append('\\');
+                                i++;
+                                continue;
+                            }
+                        }
+                    }
+
+                    if (c == '"')
+                    {
+                        inQuotes = false;
+                        continue;
+                    }
+
+                    current.Append(c);
+                }
+                else
+                {
+                    if (char.IsWhiteSpace(c))
+                    {
+                        if (hasToken)
+                        {
+                            args.Add(current.ToString());
+                            current.Clear();
+                            hasToken = false;
+                        }
+                        continue;
+                    }
+
+                    hasToken = true;
+                    if (c == '"')
+                    {
+                        inQuotes = true;
+                        continue;
+                    }
+
+                    if (c == '\\' && i + 1 < cmdLine.Length && cmdLine[i + 1] == '"')
+                    {
+                        current.Append('"');
+                        i++;
+                        continue;
+                    }
+
+                    current.Append(c);
+                }
+            }
+
+            if (hasToken)
+                args.Add(current.ToString());
+
+            return args;
+        }
+
+        /// <summary>
+        /// Appends entries to a WSLENV value without duplicating existing variable names.
+        /// </summary>
+        public static string BuildWslEnvValue(string existing, params string[] entries)
+        {
+            var result = new List<string>();
+            var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            void AddEntry(string raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                    return;
+
+                var entry = raw.Trim();
+                var slashIdx = entry.IndexOf('/');
+                var varName = slashIdx >= 0 ? entry[..slashIdx] : entry;
+                if (string.IsNullOrEmpty(varName) || !seenNames.Add(varName))
+                    return;
+
+                result.Add(entry);
+            }
+
+            if (!string.IsNullOrEmpty(existing))
+            {
+                foreach (var part in existing.Split(':', StringSplitOptions.RemoveEmptyEntries))
+                    AddEntry(part);
+            }
+
+            if (entries != null)
+            {
+                foreach (var entry in entries)
+                    AddEntry(entry);
+            }
+
+            return string.Join(':', result);
+        }
+
+        /// <summary>
+        /// Builds the argument list for `wsl.exe [-d &lt;distro&gt;] [--cd &lt;linuxWorkDir&gt;] --exec &lt;linuxGitPath&gt; &lt;gitArgs...&gt;`.
+        /// </summary>
+        public static List<string> BuildWslProcessArgs(string distro, string linuxWorkDir, string linuxGitPath, IEnumerable<string> gitArgs)
+        {
+            var argv = new List<string>();
+            if (!string.IsNullOrWhiteSpace(distro))
+            {
+                argv.Add("-d");
+                argv.Add(distro);
+            }
+
+            if (!string.IsNullOrWhiteSpace(linuxWorkDir))
+            {
+                argv.Add("--cd");
+                argv.Add(linuxWorkDir);
+            }
+
+            argv.Add("--exec");
+            argv.Add(string.IsNullOrWhiteSpace(linuxGitPath) ? "git" : linuxGitPath);
+
+            if (gitArgs != null)
+                argv.AddRange(gitArgs);
+
+            return argv;
+        }
+
+        /// <summary>
+        /// Wraps a Windows diff/merge tool command template so that Linux paths passed by WSL git
+        /// in $LOCAL, $REMOTE, $BASE, and $MERGED are converted to Windows paths via `wslpath -w`.
+        /// </summary>
+        public static string BuildExternalToolWslCmd(string wslExecPath, string cmdTemplate)
+        {
+            var prefix = """
+                [ -n "$LOCAL" ] && LOCAL=$(wslpath -w "$LOCAL"); [ -n "$REMOTE" ] && REMOTE=$(wslpath -w "$REMOTE"); [ -n "$BASE" ] && BASE=$(wslpath -w "$BASE"); [ -n "$MERGED" ] && MERGED=$(wslpath -w "$MERGED");
+                """.Trim();
+            return $"{prefix} {wslExecPath.Quoted()} {cmdTemplate}";
+        }
+
+        /// <summary>
+        /// Escapes a string as a POSIX single-quoted literal for shell scripts invoked via `sh -c`.
+        /// </summary>
+        public static string ShellQuote(string value)
+        {
+            if (value == null)
+                return "''";
+
+            return "'" + value.Replace("'", "'\"'\"'", StringComparison.Ordinal) + "'";
+        }
+
+        /// <summary>
+        /// Determines whether a clone/submodule argument refers to a local filesystem path rather than a remote URL.
+        /// </summary>
+        public static bool IsLocalFilePath(string urlOrPath)
+        {
+            if (string.IsNullOrWhiteSpace(urlOrPath))
+                return false;
+
+            if (IsWSLPath(urlOrPath))
+                return true;
+
+            if (urlOrPath.Length >= 2 && char.IsAsciiLetter(urlOrPath[0]) && urlOrPath[1] == ':')
+                return true;
+
+            return false;
+        }
+
+        /// <summary>
+        /// Parses the output of `wsl.exe -l -q` (UTF-16LE decoded) into clean distro names.
+        /// </summary>
+        public static List<string> ParseDistroListOutput(string output)
+        {
+            var distros = new List<string>();
+            if (string.IsNullOrWhiteSpace(output))
+                return distros;
+
+            var cleaned = output.Replace("\0", string.Empty).TrimStart('\uFEFF');
+            var lines = cleaned.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (var raw in lines)
+            {
+                var line = raw.Trim();
+                line = REG_DEFAULT_MARKER().Replace(line, string.Empty).Trim();
+                if (line.StartsWith("* ", StringComparison.Ordinal))
+                    line = line[2..].Trim();
+
+                if (!string.IsNullOrWhiteSpace(line))
+                    distros.Add(line);
+            }
+
+            return distros;
+        }
+
+        /// <summary>
+        /// Cleans NUL bytes / UTF-16LE artifacts that `wsl.exe` itself emits on host-level failures.
+        /// </summary>
+        public static string DecodeWslErrorOutput(string output)
+        {
+            if (string.IsNullOrEmpty(output))
+                return string.Empty;
+
+            if (!output.Contains('\0'))
+                return output;
+
+            return output.Replace("\0", string.Empty).TrimStart('\uFEFF');
+        }
+
+        /// <summary>
+        /// Validates and trims the output of the WSL SSH_AUTH_SOCK probe.
+        /// </summary>
+        public static string ParseSshAuthSockProbeOutput(string output)
+        {
+            if (string.IsNullOrWhiteSpace(output))
+                return null;
+
+            var trimmed = output.Trim();
+            var lastLine = trimmed.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries).LastOrDefault()?.Trim();
+            if (string.IsNullOrEmpty(lastLine) || !lastLine.StartsWith('/'))
+                return null;
+
+            return lastLine;
+        }
+
+        /// <summary>
+        /// Builds a portable POSIX sh script that finds git repositories (`.git` dirs/files and bare repos) inside Linux without 9P overhead.
+        /// Emits one path per line prefixed with `REPO:` (normal repo) or `BARE:` (bare repo).
+        /// </summary>
+        public static string BuildScanReposScript(string linuxRoot, int maxDepth = 6)
+        {
+            var qRoot = ShellQuote(linuxRoot);
+            return
+                $"root={qRoot}; " +
+                $"[ -d \"$root\" ] || exit 1; " +
+                $"find \"$root\" -mindepth 1 -maxdepth {maxDepth} \\( -name node_modules -o \\( -name '.*' ! -name '.git' \\) \\) -prune -o " +
+                $"-name '.git' -prune -exec sh -c 'for g; do printf \"REPO:%s\\n\" \"$(dirname \"$g\")\"; done' _ {{}} + 2>/dev/null; " +
+                $"find \"$root\" -mindepth 1 -maxdepth {maxDepth} \\( -name node_modules -o -name '.*' \\) -prune -o " +
+                $"-type d -name 'refs' -exec sh -c 'for r; do d=$(dirname \"$r\"); [ \"$(basename \"$d\")\" != \".git\" ] && [ -f \"$d/HEAD\" ] && [ -d \"$d/objects\" ] && printf \"BARE:%s\\n\" \"$d\"; done' _ {{}} + 2>/dev/null";
+        }
+
+        /// <summary>
+        /// Builds a persistent POSIX sh watcher script for a WSL repository.
+        /// Uses `inotifywait` for instant real-time events when available; otherwise runs a lightweight
+        /// Linux-side polling loop (avoiding repeated wsl.exe process spawning and 9P I/O).
+        /// </summary>
+        public static string BuildWatcherScript(string linuxRoot, string linuxGitDir)
+        {
+            var qRoot = ShellQuote(linuxRoot);
+            var qGitDir = ShellQuote(linuxGitDir);
+
+            return
+                $"root={qRoot}; gitdir={qGitDir}; " +
+                "if command -v inotifywait >/dev/null 2>&1; then " +
+                "  if [ \"$root/.git\" = \"$gitdir\" ]; then " +
+                "    exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/\\.git/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\"; " +
+                "  else " +
+                "    exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\" \"$gitdir\"; " +
+                "  fi; " +
+                "else " +
+                "  prev_git=''; prev_wc=''; " +
+                "  while [ -d \"$root\" ]; do " +
+                "    cur_git=$( ( (stat -c '%n:%Y:%s:%i' \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null || ls -ln \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null); " +
+                "      find \"$gitdir/refs\" \"$gitdir/reftable\" \"$gitdir/worktrees\" \"$gitdir/modules\" -maxdepth 3 \\( -name HEAD -o -name ORIG_HEAD -o -type f \\) -exec sh -c 'stat -c \"%n:%Y:%s:%i\" \"$@\" 2>/dev/null || ls -ln \"$@\" 2>/dev/null' _ {{}} + 2>/dev/null | sort) | cksum); " +
+                "    cur_wc=$(git -C \"$root\" --no-optional-locks status --porcelain=v1 -uall 2>/dev/null | cksum); " +
+                "    if [ -n \"$prev_git\" ] && [ \"$cur_git\" != \"$prev_git\" ]; then printf 'POLL:GIT\\n'; fi; " +
+                "    if [ -n \"$prev_wc\" ] && [ \"$cur_wc\" != \"$prev_wc\" ]; then printf 'POLL:WC\\n'; fi; " +
+                "    prev_git=\"$cur_git\"; prev_wc=\"$cur_wc\"; " +
+                "    sleep 2; " +
+                "  done; " +
+                "fi";
+        }
+
+        /// <summary>
+        /// List installed WSL distributions on Windows.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static List<string> ListDistributions()
+        {
+            if (!IsAvailable)
+                return [];
+
+            var output = ExecuteCapture(null, ["-l", "-q"], Encoding.Unicode, out var exitCode, timeoutMs: 5000);
+            if (exitCode != 0 || string.IsNullOrWhiteSpace(output))
+                return [];
+
+            return ParseDistroListOutput(output);
+        }
+
+        /// <summary>
+        /// Reads and caches `[automount] root` from `/etc/wsl.conf` for the specified distro.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string GetMountRoot(string distro)
+        {
+            var key = string.IsNullOrWhiteSpace(distro) ? "__default__" : distro;
+            if (_mountRootCache.TryGetValue(key, out var cached))
+            {
+                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                    return cached.Value;
+            }
+
+            if (!IsAvailable)
+                return "/mnt/";
+
+            var argv = BuildWslProcessArgs(distro, null, "cat", ["/etc/wsl.conf"]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
+            var root = exitCode == 0 ? ParseAutomountRoot(output) : "/mnt/";
+            _mountRootCache[key] = new CachedProbe<string>(exitCode == 0, root, DateTime.UtcNow);
+            return root;
+        }
+
+        /// <summary>
+        /// Find git executable in the specified WSL distribution (cached).
+        /// Returns null if git is not installed in that distro.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
         public static string FindGitExecutable(string distro = null)
         {
             if (!IsAvailable)
                 return null;
 
-            var useDistro = distro ?? DefaultDistro;
-            var args = string.IsNullOrEmpty(useDistro) ? "which git" : $"-d {useDistro} which git";
-
-            var start = new ProcessStartInfo();
-            start.FileName = "wsl.exe";
-            start.Arguments = args;
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            start.RedirectStandardOutput = true;
-            start.StandardOutputEncoding = Encoding.UTF8;
-
-            try
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
+            if (_gitPathCache.TryGetValue(key, out var cached))
             {
-                using var proc = Process.Start(start);
-                if (proc == null)
-                    return null;
-
-                var output = proc.StandardOutput.ReadToEnd().Trim();
-                proc.WaitForExit();
-
-                if (proc.ExitCode == 0 && !string.IsNullOrEmpty(output))
-                {
-                    // Return the path to git in WSL format (e.g., /usr/bin/git)
-                    return output;
-                }
+                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                    return cached.Found ? cached.Value : null;
             }
-            catch
+
+            var argv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", "command -v git"]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
+            var path = exitCode == 0 ? output?.Trim() : null;
+            if (!string.IsNullOrEmpty(path) && path.StartsWith('/'))
             {
-                // Ignore errors
+                _gitPathCache[key] = new CachedProbe<string>(true, path, DateTime.UtcNow);
+                return path;
+            }
+
+            _gitPathCache[key] = new CachedProbe<string>(false, null, DateTime.UtcNow);
+            return null;
+        }
+
+        /// <summary>
+        /// Get git version from WSL.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string GetGitVersion(string distro = null, string gitPath = null)
+        {
+            if (!IsAvailable)
+                return null;
+
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["--version"]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
+            return exitCode == 0 && !string.IsNullOrWhiteSpace(output) ? output.Trim() : null;
+        }
+
+        /// <summary>
+        /// Get git-flow version output from WSL.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string GetGitFlowVersion(string distro = null, string gitPath = null)
+        {
+            if (!IsAvailable)
+                return null;
+
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["flow", "version"]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
+            return exitCode == 0 && !string.IsNullOrWhiteSpace(output) ? output.Trim() : null;
+        }
+
+        /// <summary>
+        /// Probes once (cached) for a live SSH_AUTH_SOCK inside the WSL distro, checking interactive shell rc
+        /// and common agent socket paths.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string GetSshAuthSock(string distro)
+        {
+            if (!IsAvailable)
+                return null;
+
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
+            if (_sshAuthSockCache.TryGetValue(key, out var cached))
+            {
+                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                    return cached.Found ? cached.Value : null;
+            }
+
+            const string probe =
+                "if [ -n \"$SSH_AUTH_SOCK\" ] && [ -S \"$SSH_AUTH_SOCK\" ]; then printf '%s\\n' \"$SSH_AUTH_SOCK\"; exit 0; fi; " +
+                "s=$(${SHELL:-/bin/sh} -ic 'printf %s \"$SSH_AUTH_SOCK\"' 2>/dev/null); " +
+                "if [ -n \"$s\" ] && [ -S \"$s\" ]; then printf '%s\\n' \"$s\"; exit 0; fi; " +
+                "uid=$(id -u); " +
+                "for c in \"${XDG_RUNTIME_DIR:-/run/user/$uid}/ssh-agent.socket\" \"/run/user/$uid/keyring/ssh\" \"/run/user/$uid/gnupg/S.gpg-agent.ssh\"; do " +
+                "  if [ -S \"$c\" ]; then printf '%s\\n' \"$c\"; exit 0; fi; " +
+                "done; exit 1";
+
+            var argv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", probe]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
+            var sock = exitCode == 0 ? ParseSshAuthSockProbeOutput(output) : null;
+            _sshAuthSockCache[key] = new CachedProbe<string>(sock != null, sock, DateTime.UtcNow);
+            return sock;
+        }
+
+        /// <summary>
+        /// Checks whether the WSL distro already has a `credential.helper` configured in git.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static bool HasConfiguredCredentialHelper(string distro, string gitPath = null)
+        {
+            if (!IsAvailable)
+                return false;
+
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
+            if (_credentialHelperCache.TryGetValue(key, out var cached))
+            {
+                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                    return cached.Value;
+            }
+
+            var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["config", "--get", "credential.helper"]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
+            var hasHelper = exitCode == 0 && !string.IsNullOrWhiteSpace(output);
+            _credentialHelperCache[key] = new CachedProbe<bool>(hasHelper, hasHelper, DateTime.UtcNow);
+            return hasHelper;
+        }
+
+        /// <summary>
+        /// Attempts to locate Windows Git Credential Manager and return its WSL Linux path.
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string FindWindowsGcmWslPath(string distro)
+        {
+            var candidates = new List<string>();
+            var hostGit = OS.FindGitExecutable();
+            if (!string.IsNullOrEmpty(hostGit))
+            {
+                var binDir = Path.GetDirectoryName(hostGit);
+                if (!string.IsNullOrEmpty(binDir))
+                    candidates.Add(Path.GetFullPath(Path.Combine(binDir, "..", "mingw64", "bin", "git-credential-manager.exe")));
+            }
+
+            candidates.Add(@"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe");
+
+            foreach (var candidate in candidates)
+            {
+                if (File.Exists(candidate))
+                    return ConvertWindowsPathToWSL(candidate, distro);
             }
 
             return null;
         }
 
         /// <summary>
-        /// Get git version from WSL
+        /// Scans a WSL directory for git repositories directly inside Linux via `find`.
+        /// Returns null if the WSL scan failed so callers can fall back to standard traversal.
         /// </summary>
-        public static string GetGitVersion(string distro = null)
+        [SupportedOSPlatform("windows")]
+        public static List<(string Path, bool IsBare)> ScanRepositories(string wslRootDir, int maxDepth = 6)
         {
-            if (!IsAvailable)
+            if (!IsAvailable || !TryParseWslPath(wslRootDir, out var distro, out var linuxRoot))
                 return null;
 
-            var useDistro = distro ?? DefaultDistro;
-            var args = string.IsNullOrEmpty(useDistro) ? "git --version" : $"-d {useDistro} git --version";
+            var script = BuildScanReposScript(linuxRoot, maxDepth);
+            var argv = BuildWslProcessArgs(distro, null, "sh", ["-c", script]);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 30000);
+            if (exitCode != 0)
+                return null;
 
-            var start = new ProcessStartInfo();
-            start.FileName = "wsl.exe";
-            start.Arguments = args;
-            start.UseShellExecute = false;
-            start.CreateNoWindow = true;
-            start.RedirectStandardOutput = true;
-            start.StandardOutputEncoding = Encoding.UTF8;
+            var mountRoot = GetMountRoot(distro);
+            var results = new List<(string Path, bool IsBare)>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
-            try
+            var lines = (output ?? string.Empty).Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            foreach (var line in lines)
             {
-                using var proc = Process.Start(start);
-                if (proc == null)
-                    return null;
+                bool isBare;
+                string linuxPath;
+                if (line.StartsWith("REPO:", StringComparison.Ordinal))
+                {
+                    isBare = false;
+                    linuxPath = line[5..].Trim();
+                }
+                else if (line.StartsWith("BARE:", StringComparison.Ordinal))
+                {
+                    isBare = true;
+                    linuxPath = line[5..].Trim();
+                }
+                else
+                {
+                    continue;
+                }
 
-                var output = proc.StandardOutput.ReadToEnd().Trim();
-                proc.WaitForExit();
+                if (string.IsNullOrEmpty(linuxPath))
+                    continue;
 
-                if (proc.ExitCode == 0)
-                    return output;
+                var winPath = ConvertWSLPathToWindows(linuxPath, distro, mountRoot).Replace('\\', '/').TrimEnd('/');
+                if (seen.Add(winPath))
+                    results.Add((winPath, isBare));
             }
-            catch
-            {
-                // Ignore errors
-            }
 
-            return null;
+            return results;
         }
 
+        [SupportedOSPlatform("windows")]
         private static bool CheckWSLAvailability()
         {
             try
             {
-                var start = new ProcessStartInfo();
-                start.FileName = "wsl.exe";
-                start.Arguments = "--status";
-                start.UseShellExecute = false;
-                start.CreateNoWindow = true;
-                start.RedirectStandardOutput = true;
-                start.RedirectStandardError = true;
-
-                using var proc = Process.Start(start);
-                if (proc == null)
-                    return false;
-
-                proc.WaitForExit();
-                return proc.ExitCode == 0;
+                ExecuteCapture(null, ["--status"], Encoding.Unicode, out var exitCode, timeoutMs: 5000);
+                return exitCode == 0;
             }
             catch
             {
@@ -231,59 +817,63 @@ namespace SourceGit.Native
             }
         }
 
+        [SupportedOSPlatform("windows")]
         private static string GetDefaultDistribution()
         {
+            var distros = ListDistributions();
+            return distros.Count > 0 ? distros[0] : null;
+        }
+
+        [SupportedOSPlatform("windows")]
+        private static string ExecuteCapture(string distro, IEnumerable<string> args, Encoding stdoutEncoding, out int exitCode, int timeoutMs)
+        {
+            exitCode = -1;
+            var start = new ProcessStartInfo
+            {
+                FileName = "wsl.exe",
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = stdoutEncoding ?? Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8,
+            };
+
+            if (!string.IsNullOrWhiteSpace(distro))
+            {
+                start.ArgumentList.Add("-d");
+                start.ArgumentList.Add(distro);
+            }
+
+            foreach (var arg in args)
+                start.ArgumentList.Add(arg);
+
             try
             {
-                var start = new ProcessStartInfo();
-                start.FileName = "wsl.exe";
-                start.Arguments = "-l -q";
-                start.UseShellExecute = false;
-                start.CreateNoWindow = true;
-                start.RedirectStandardOutput = true;
-                start.StandardOutputEncoding = Encoding.Unicode; // WSL uses UTF-16
-
                 using var proc = Process.Start(start);
                 if (proc == null)
                     return null;
 
-                var output = proc.StandardOutput.ReadToEnd();
-                proc.WaitForExit();
-
-                if (proc.ExitCode == 0 && !string.IsNullOrWhiteSpace(output))
+                var outputTask = proc.StandardOutput.ReadToEndAsync();
+                if (!proc.WaitForExit(timeoutMs))
                 {
-                    // The first line is the default distribution
-                    var lines = output.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
-                    if (lines.Length > 0)
-                    {
-                        // Clean up the distribution name
-                        var distro = lines[0].Trim();
-                        
-                        // Remove default markers - these can be localized or in different formats
-                        // Common formats: "(Default)", "* ", "(par défaut)", etc.
-                        distro = REG_DEFAULT_MARKER().Replace(distro, "").Trim();
-                        
-                        // Remove any null characters or special characters
-                        distro = distro.Replace("\0", "");
-                        
-                        // Return only if we have a valid name left
-                        if (!string.IsNullOrWhiteSpace(distro))
-                            return distro;
-                    }
+                    try { proc.Kill(true); } catch { }
+                    return null;
                 }
+
+                exitCode = proc.ExitCode;
+                return outputTask.GetAwaiter().GetResult();
             }
             catch
             {
-                // Ignore errors
+                return null;
             }
-
-            return null;
         }
 
         [GeneratedRegex(@"^[\*\s]*\(.*?\)[\*\s]*", RegexOptions.IgnoreCase)]
         private static partial Regex REG_DEFAULT_MARKER();
 
-        [GeneratedRegex(@"^\\\\wsl[\.$]\\([^\\]+)\\(.*)$", RegexOptions.IgnoreCase)]
+        [GeneratedRegex(@"^//(?:wsl\$|wsl\.localhost)/([^/]+)(?:/(.*))?$", RegexOptions.IgnoreCase)]
         private static partial Regex REG_WSL_PATH();
     }
 }

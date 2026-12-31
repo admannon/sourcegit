@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -28,7 +28,7 @@ namespace SourceGit.Commands
                 {
                     if (line.StartsWith("worktree ", StringComparison.Ordinal))
                     {
-                        last = new Models.Worktree() { FullPath = line.Substring(9).Trim() };
+                        last = new Models.Worktree() { FullPath = FromGitPath(line.Substring(9).Trim()) };
                         worktrees.Add(last);
                         continue;
                     }
@@ -64,17 +64,18 @@ namespace SourceGit.Commands
 
         public async Task<bool> AddAsync(string fullpath, string name)
         {
+            var gitPath = ToGitPath(fullpath);
             if (string.IsNullOrEmpty(name))
-                Args = $"worktree add {fullpath.Quoted()}";
+                Args = $"worktree add {gitPath.Quoted()}";
             else
-                Args = $"worktree add -b {name} {fullpath.Quoted()}";
+                Args = $"worktree add -b {name} {gitPath.Quoted()}";
 
             return await ExecAsync().ConfigureAwait(false);
         }
 
         public async Task<bool> AddWithLocalBranchAsync(string fullpath, string localBranch)
         {
-            Args = $"worktree add -B {localBranch} {fullpath.Quoted()} {localBranch}";
+            Args = $"worktree add -B {localBranch} {ToGitPath(fullpath).Quoted()} {localBranch}";
             return await ExecAsync().ConfigureAwait(false);
         }
 
@@ -88,7 +89,7 @@ namespace SourceGit.Commands
             else if (!string.IsNullOrEmpty(name))
                 builder.Append("-b ").Append(name).Append(' ');
 
-            builder.Append(fullpath.Quoted()).Append(' ').Append(remoteBranch);
+            builder.Append(ToGitPath(fullpath).Quoted()).Append(' ').Append(remoteBranch);
 
             Args = builder.ToString();
             return await ExecAsync().ConfigureAwait(false);
@@ -102,22 +103,23 @@ namespace SourceGit.Commands
 
         public async Task<bool> LockAsync(string fullpath)
         {
-            Args = $"worktree lock {fullpath.Quoted()}";
+            Args = $"worktree lock {ToGitPath(fullpath).Quoted()}";
             return await ExecAsync().ConfigureAwait(false);
         }
 
         public async Task<bool> UnlockAsync(string fullpath)
         {
-            Args = $"worktree unlock {fullpath.Quoted()}";
+            Args = $"worktree unlock {ToGitPath(fullpath).Quoted()}";
             return await ExecAsync().ConfigureAwait(false);
         }
 
         public async Task<bool> RemoveAsync(string fullpath, bool force)
         {
+            var gitPath = ToGitPath(fullpath);
             if (force)
-                Args = $"worktree remove -f {fullpath.Quoted()}";
+                Args = $"worktree remove -f {gitPath.Quoted()}";
             else
-                Args = $"worktree remove {fullpath.Quoted()}";
+                Args = $"worktree remove {gitPath.Quoted()}";
 
             return await ExecAsync().ConfigureAwait(false);
         }

@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Text;
@@ -50,16 +50,12 @@ namespace SourceGit.Commands
 
         public async Task<bool> ExecAsync()
         {
-            var starter = new ProcessStartInfo();
-            starter.WorkingDirectory = _repo;
-            starter.FileName = Native.OS.GitExecutable;
-            starter.Arguments = "-c core.editor=true update-index --index-info";
-            starter.UseShellExecute = false;
-            starter.CreateNoWindow = true;
-            starter.WindowStyle = ProcessWindowStyle.Hidden;
-            starter.RedirectStandardInput = true;
-            starter.RedirectStandardOutput = false;
-            starter.RedirectStandardError = true;
+            var starter = Command.CreateRawGitStartInfo(
+                _repo,
+                "-c core.editor=true update-index --index-info",
+                redirectInput: true,
+                redirectOutput: false,
+                redirectError: true);
             starter.StandardInputEncoding = new UTF8Encoding(false);
             starter.StandardErrorEncoding = Encoding.UTF8;
 
@@ -69,7 +65,7 @@ namespace SourceGit.Commands
                 await proc.StandardInput.WriteAsync(_patchBuilder.ToString());
                 proc.StandardInput.Close();
 
-                var err = await proc.StandardError.ReadToEndAsync().ConfigureAwait(false);
+                var err = Native.WSL.DecodeWslErrorOutput(await proc.StandardError.ReadToEndAsync().ConfigureAwait(false));
                 await proc.WaitForExitAsync().ConfigureAwait(false);
                 var rs = proc.ExitCode == 0;
 

@@ -35,6 +35,16 @@ namespace SourceGit.Models
             if (string.IsNullOrEmpty(normalized))
                 return false;
 
+            if (OperatingSystem.IsWindows() && Native.WSL.TryParseWslPath(normalized, out var distro, out var linuxPath))
+            {
+                var target = Native.OS.ResolveGitTarget(path);
+                if (target.UseWsl)
+                {
+                    value = linuxPath;
+                    return true;
+                }
+            }
+
             // Git for Windows uses the `%(prefix)/` prefix for UNC paths.
             value = OperatingSystem.IsWindows() && normalized.StartsWith("//", StringComparison.Ordinal) ? $"%(prefix)/{normalized}" : normalized;
             return true;

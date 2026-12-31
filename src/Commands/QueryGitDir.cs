@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 
 namespace SourceGit.Commands
 {
@@ -23,6 +23,9 @@ namespace SourceGit.Commands
             var stdout = rs.StdOut.Trim();
             if (string.IsNullOrEmpty(stdout))
                 return null;
+
+            if (IsUsingWslForCommand() && stdout.StartsWith('/'))
+                return FromGitPath(stdout);
 
             return Path.IsPathRooted(stdout) ? stdout : Path.GetFullPath(Path.Combine(WorkingDirectory, stdout));
         }

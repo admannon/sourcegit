@@ -1,4 +1,4 @@
-﻿namespace SourceGit.Commands
+namespace SourceGit.Commands
 {
     public class Archive : Command
     {
@@ -6,7 +6,7 @@
         {
             WorkingDirectory = repo;
             Context = repo;
-            Args = $"archive --format=zip --verbose --output={saveTo.Quoted()} {revision}";
+            Args = $"archive --format=zip --verbose --output={ToGitPath(saveTo).Quoted()} {revision}";
         }
     }
 }

@@ -88,9 +88,9 @@ When a repository has a Git executable override configured:
 
 For each repository, SourceGit determines which Git executable to use in this order:
 
-1. **Repository Override** (if configured and valid)
-2. **Global Setting** (from Preferences → GIT → Install Path)
-3. **Auto-Detection** (searches system PATH and registry)
+1. **Repository Override** (if configured in `sourcegit.settings`)
+2. **Location-Based WSL Detection** (when the repository path is under `\\wsl.localhost\<distro>\...` or `\\wsl$\<distro>\...` and `git` is installed inside that distro)
+3. **Global / Host Setting** (from Preferences → GIT → Install Path, or auto-detected host git)
 
 ## Configuration File
 

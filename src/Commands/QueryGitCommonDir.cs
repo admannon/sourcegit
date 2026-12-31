@@ -1,4 +1,4 @@
-﻿using System.IO;
+using System.IO;
 using System.Threading.Tasks;
 
 namespace SourceGit.Commands
@@ -19,6 +19,9 @@ namespace SourceGit.Commands
                 return string.Empty;
 
             var dir = rs.StdOut.Trim();
+            if (IsUsingWslForCommand() && dir.StartsWith('/'))
+                return FromGitPath(dir);
+
             if (Path.IsPathRooted(dir))
                 return dir;
             return Path.GetFullPath(Path.Combine(WorkingDirectory, dir));

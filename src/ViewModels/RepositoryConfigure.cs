@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Threading.Tasks;
 
@@ -97,6 +97,7 @@ namespace SourceGit.ViewModels
                 if (_repo.Settings.GitExecutableOverride != value)
                 {
                     _repo.Settings.GitExecutableOverride = value;
+                    Models.RepositorySettings.RegisterWorkingDirectory(_repo.FullPath, _repo.Settings);
                     OnPropertyChanged();
                     OnPropertyChanged(nameof(EffectiveGitExecutable));
                 }
@@ -107,9 +108,8 @@ namespace SourceGit.ViewModels
         {
             get
             {
-                if (!string.IsNullOrEmpty(_repo.Settings.GitExecutableOverride))
-                    return _repo.Settings.GitExecutableOverride;
-                return Native.OS.GitExecutable;
+                var target = Native.OS.ResolveGitTarget(_repo.FullPath, _repo.Settings.GitExecutableOverride);
+                return target.DisplayName;
             }
         }
 
