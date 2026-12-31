@@ -42,8 +42,9 @@ namespace SourceGit.Models
             {
                 _isWslWatcher = true;
                 var linuxGitDir = Native.WSL.ConvertWindowsPathToWSL(gitDir, distro);
-                _wslCts = new CancellationTokenSource();
-                _ = Task.Run(() => RunWslWatcherLoopAsync(distro, linuxRoot, linuxGitDir, _wslCts.Token));
+                var cts = new CancellationTokenSource();
+                _wslCts = cts;
+                _ = Task.Run(() => RunWslWatcherLoopAsync(distro, linuxRoot, linuxGitDir, cts));
                 return;
             }
 
@@ -195,24 +196,16 @@ namespace SourceGit.Models
                 // Ignore cancellation errors.
             }
 
+            Native.WSL.TrackedWslProcess tracking;
             lock (_wslProcLock)
             {
-                try
-                {
-                    if (_wslProc is { HasExited: false })
-                        _wslProc.Kill(true);
-                }
-                catch
-                {
-                    // Ignore kill errors.
-                }
-
-                _wslProc?.Dispose();
-                _wslProc = null;
+                tracking = _wslTracking;
+                _wslTracking = null;
             }
 
-            _wslCts?.Dispose();
-            _wslCts = null;
+            // Closing stdin delivers EOF to the Linux watcher watchdog so inotifywait/polling exits cleanly
+            // inside WSL2; RequestStopAsync then waits briefly off-UI-thread before force-killing wsl.exe.
+            tracking?.RequestStopAsync(graceMs: 500);
 
             foreach (var watcher in _watchers)
             {
@@ -232,89 +225,115 @@ namespace SourceGit.Models
             _timer = null;
         }
 
-        private async Task RunWslWatcherLoopAsync(string distro, string linuxRoot, string linuxGitDir, CancellationToken token)
+        private async Task RunWslWatcherLoopAsync(string distro, string linuxRoot, string linuxGitDir, CancellationTokenSource cts)
         {
+            var token = cts.Token;
             var script = Native.WSL.BuildWatcherScript(linuxRoot, linuxGitDir);
             var normalizedRoot = linuxRoot.TrimEnd('/');
             var normalizedGitDir = linuxGitDir.TrimEnd('/');
 
             var retryDelayMs = 2000;
-            while (!token.IsCancellationRequested)
+            try
             {
-                var start = new ProcessStartInfo
+                while (!token.IsCancellationRequested)
                 {
-                    FileName = "wsl.exe",
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8,
-                    StandardErrorEncoding = Encoding.UTF8,
-                };
-
-                foreach (var arg in Native.WSL.BuildWslProcessArgs(distro, null, "sh", ["-c", script]))
-                    start.ArgumentList.Add(arg);
-
-                try
-                {
-                    using var proc = new Process { StartInfo = start };
-                    lock (_wslProcLock)
+                    var start = new ProcessStartInfo
                     {
-                        if (token.IsCancellationRequested)
-                            return;
+                        FileName = "wsl.exe",
+                        UseShellExecute = false,
+                        CreateNoWindow = true,
+                        // Keep stdin open until Dispose/crash so the Linux watchdog receives EOF on shutdown.
+                        RedirectStandardInput = true,
+                        RedirectStandardOutput = true,
+                        RedirectStandardError = true,
+                        StandardOutputEncoding = Encoding.UTF8,
+                        StandardErrorEncoding = Encoding.UTF8,
+                    };
 
-                        _wslProc = proc;
+                    foreach (var arg in Native.WSL.BuildWslProcessArgs(distro, null, "sh", ["-c", script]))
+                        start.ArgumentList.Add(arg);
+
+                    Native.WSL.TrackedWslProcess tracking = null;
+                    try
+                    {
+                        using var proc = new Process { StartInfo = start };
+                        lock (_wslProcLock)
+                        {
+                            if (token.IsCancellationRequested)
+                                return;
+
+                            if (!proc.Start())
+                                return;
+
+                            tracking = Native.WSL.TrackProcess(proc, _root, closeStdInOnStop: true);
+                            _wslTracking = tracking;
+                        }
+
+                        proc.ErrorDataReceived += (_, _) => { };
+                        proc.BeginErrorReadLine();
+
+                        var startedAt = DateTime.UtcNow;
+
+                        while (!token.IsCancellationRequested)
+                        {
+                            var line = await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false);
+                            if (line == null)
+                                break;
+
+                            HandleWslWatcherLine(line, normalizedRoot, normalizedGitDir);
+                        }
+
+                        if (token.IsCancellationRequested)
+                            tracking?.RequestStopAsync(graceMs: 500);
+
+                        if (DateTime.UtcNow - startedAt > TimeSpan.FromSeconds(30))
+                            retryDelayMs = 2000;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        tracking?.RequestStopAsync(graceMs: 500);
+                        return;
+                    }
+                    catch
+                    {
+                        // Fall through to retry with backoff.
+                    }
+                    finally
+                    {
+                        lock (_wslProcLock)
+                        {
+                            if (ReferenceEquals(_wslTracking, tracking))
+                                _wslTracking = null;
+                        }
+
+                        // Untrack BEFORE `using var proc` disposes the Process handle.
+                        tracking?.Dispose();
                     }
 
-                    if (!proc.Start())
+                    if (token.IsCancellationRequested)
                         return;
 
-                    proc.ErrorDataReceived += (_, _) => { };
-                    proc.BeginErrorReadLine();
-
-                    var startedAt = DateTime.UtcNow;
-
-                    while (!token.IsCancellationRequested)
+                    try
                     {
-                        var line = await proc.StandardOutput.ReadLineAsync(token).ConfigureAwait(false);
-                        if (line == null)
-                            break;
-
-                        HandleWslWatcherLine(line, normalizedRoot, normalizedGitDir);
+                        await Task.Delay(retryDelayMs, token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        return;
                     }
 
-                    if (DateTime.UtcNow - startedAt > TimeSpan.FromSeconds(30))
-                        retryDelayMs = 2000;
+                    retryDelayMs = Math.Min(retryDelayMs * 2, 30000);
                 }
-                catch (OperationCanceledException)
+            }
+            finally
+            {
+                lock (_wslProcLock)
                 {
-                    return;
-                }
-                catch
-                {
-                    // Fall through to retry with backoff.
-                }
-                finally
-                {
-                    lock (_wslProcLock)
-                    {
-                        _wslProc = null;
-                    }
+                    if (ReferenceEquals(_wslCts, cts))
+                        _wslCts = null;
                 }
 
-                if (token.IsCancellationRequested)
-                    return;
-
-                try
-                {
-                    await Task.Delay(retryDelayMs, token).ConfigureAwait(false);
-                }
-                catch (OperationCanceledException)
-                {
-                    return;
-                }
-
-                retryDelayMs = Math.Min(retryDelayMs * 2, 30000);
+                cts.Dispose();
             }
         }
 
@@ -667,7 +686,7 @@ namespace SourceGit.Models
         private List<FileSystemWatcher> _watchers;
         private Timer _timer;
         private CancellationTokenSource _wslCts;
-        private Process _wslProc;
+        private Native.WSL.TrackedWslProcess _wslTracking;
         private readonly object _wslProcLock = new();
 
         private int _disposed;

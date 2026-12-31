@@ -7,6 +7,8 @@ using System.Linq;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace SourceGit.Native
 {
@@ -19,6 +21,118 @@ namespace SourceGit.Native
     {
         public readonly record struct CachedProbe<T>(bool Found, T Value, DateTime CheckedAtUtc);
 
+        /// <summary>
+        /// Tracks a live `wsl.exe` (or test subprocess) so SourceGit can deliver stdin EOF for graceful
+        /// Linux-side cleanup and terminate any stragglers when a repo tab closes or the app exits.
+        /// </summary>
+        public sealed class TrackedWslProcess : IDisposable
+        {
+            internal readonly object Sync = new();
+            internal readonly Process Process;
+            internal readonly string RepoPath;
+            internal readonly bool CloseStdInOnStop;
+            internal bool Disposed;
+            internal bool StopRequested;
+            private readonly int _id;
+            private bool _stdInClosed;
+
+            internal TrackedWslProcess(int id, Process process, string repoPath, bool closeStdInOnStop)
+            {
+                _id = id;
+                Process = process;
+                RepoPath = repoPath;
+                CloseStdInOnStop = closeStdInOnStop;
+            }
+
+            internal void CloseStdInIfNeeded()
+            {
+                lock (Sync)
+                {
+                    if (Disposed || _stdInClosed || !CloseStdInOnStop)
+                        return;
+
+                    _stdInClosed = true;
+                    try
+                    {
+                        if (!Process.HasExited)
+                            Process.StandardInput.Close();
+                    }
+                    catch
+                    {
+                        // Ignore errors if stdin is already closed or the process exited.
+                    }
+                }
+            }
+
+            internal bool IsAlive()
+            {
+                lock (Sync)
+                {
+                    if (Disposed)
+                        return false;
+
+                    try
+                    {
+                        return !Process.HasExited;
+                    }
+                    catch
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            internal void KillTree()
+            {
+                lock (Sync)
+                {
+                    if (Disposed)
+                        return;
+
+                    try
+                    {
+                        if (!Process.HasExited)
+                            Process.Kill(true);
+                    }
+                    catch
+                    {
+                        // Ignore errors if the process already exited.
+                    }
+                }
+            }
+
+            /// <summary>
+            /// Closes stdin immediately to trigger graceful EOF shutdown, then force-kills after <paramref name="graceMs"/>
+            /// on a background task so UI callers never block.
+            /// </summary>
+            public void RequestStopAsync(int graceMs = 500)
+            {
+                lock (Sync)
+                {
+                    if (Disposed || StopRequested)
+                        return;
+
+                    StopRequested = true;
+                }
+
+                CloseStdInIfNeeded();
+                _ = Task.Run(() => StopTrackedProcesses([this], graceMs));
+            }
+
+            public void Dispose()
+            {
+                lock (Sync)
+                {
+                    if (Disposed)
+                        return;
+
+                    Disposed = true;
+                }
+
+                _activeProcesses.TryRemove(new KeyValuePair<int, TrackedWslProcess>(_id, this));
+            }
+        }
+
         private static readonly object _globalProbeLock = new();
         private static bool? _isWSLAvailable = null;
         private static string _defaultDistro = null;
@@ -29,9 +143,129 @@ namespace SourceGit.Native
         private static readonly ConcurrentDictionary<string, CachedProbe<bool>> _credentialHelperCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _gcmPathCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _shellPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<int, TrackedWslProcess> _activeProcesses = new();
         private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(10);
 
         private static object GetDistroLock(string key) => _distroLocks.GetOrAdd(key, static _ => new object());
+
+        /// <summary>
+        /// Checks whether <paramref name="candidatePath"/> matches <paramref name="directoryPath"/> or lies beneath it.
+        /// </summary>
+        public static bool IsPathUnderDirectory(string candidatePath, string directoryPath)
+        {
+            if (string.IsNullOrWhiteSpace(candidatePath) || string.IsNullOrWhiteSpace(directoryPath))
+                return false;
+
+            var normalizedCandidate = candidatePath.Replace('\\', '/').TrimEnd('/');
+            var normalizedDir = directoryPath.Replace('\\', '/').TrimEnd('/');
+            if (normalizedDir.Length == 0 || normalizedCandidate.Length == 0)
+                return false;
+
+            var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (normalizedCandidate.Equals(normalizedDir, comparison))
+                return true;
+
+            return normalizedCandidate.StartsWith(normalizedDir + "/", comparison);
+        }
+
+        /// <summary>
+        /// Registers a started process for lifecycle cleanup on repository close and application exit.
+        /// Always dispose the returned handle BEFORE disposing <paramref name="proc"/>.
+        /// </summary>
+        public static TrackedWslProcess TrackProcess(Process proc, string repoPath = null, bool closeStdInOnStop = false)
+        {
+            if (proc == null)
+                return null;
+
+            int id;
+            try
+            {
+                id = proc.Id;
+            }
+            catch
+            {
+                return null;
+            }
+
+            var entry = new TrackedWslProcess(id, proc, repoPath, closeStdInOnStop);
+            _activeProcesses[id] = entry;
+            return entry;
+        }
+
+        /// <summary>
+        /// Gracefully stops and terminates all tracked WSL processes bound to <paramref name="repoPath"/>.
+        /// Stdin EOF is sent immediately; grace waiting and force-kill run asynchronously so UI stays responsive.
+        /// </summary>
+        public static void TerminateProcessesForPath(string repoPath, int graceMs = 500)
+        {
+            if (string.IsNullOrWhiteSpace(repoPath) || _activeProcesses.IsEmpty)
+                return;
+
+            var targets = new List<TrackedWslProcess>();
+            foreach (var entry in _activeProcesses.Values)
+            {
+                if (!string.IsNullOrWhiteSpace(entry.RepoPath) && IsPathUnderDirectory(entry.RepoPath, repoPath))
+                    targets.Add(entry);
+            }
+
+            if (targets.Count == 0)
+                return;
+
+            foreach (var entry in targets)
+                entry.CloseStdInIfNeeded();
+
+            _ = Task.Run(() => StopTrackedProcesses(targets, graceMs));
+        }
+
+        /// <summary>
+        /// Gracefully stops and terminates all tracked WSL processes using a shared grace deadline.
+        /// Safe to call multiple times (e.g. from desktop.Exit and ProcessExit).
+        /// </summary>
+        public static void TerminateAllProcesses(int graceMs = 800)
+        {
+            if (_activeProcesses.IsEmpty)
+                return;
+
+            var targets = _activeProcesses.Values.ToList();
+            if (targets.Count == 0)
+                return;
+
+            foreach (var entry in targets)
+                entry.CloseStdInIfNeeded();
+
+            StopTrackedProcesses(targets, graceMs);
+        }
+
+        private static void StopTrackedProcesses(List<TrackedWslProcess> targets, int graceMs)
+        {
+            if (targets == null || targets.Count == 0)
+                return;
+
+            if (graceMs > 0)
+            {
+                var deadline = DateTime.UtcNow.AddMilliseconds(graceMs);
+                while (DateTime.UtcNow < deadline)
+                {
+                    var anyAlive = false;
+                    foreach (var entry in targets)
+                    {
+                        if (entry.IsAlive())
+                        {
+                            anyAlive = true;
+                            break;
+                        }
+                    }
+
+                    if (!anyAlive)
+                        return;
+
+                    Thread.Sleep(25);
+                }
+            }
+
+            foreach (var entry in targets)
+                entry.KillTree();
+        }
 
         /// <summary>
         /// Clears all cached WSL availability, distro, git path, mount root, SSH agent, credential helper, and shell PATH probes.
@@ -698,9 +932,10 @@ namespace SourceGit.Native
         }
 
         /// <summary>
-        /// Builds a persistent POSIX sh watcher script for a WSL repository.
-        /// Uses `inotifywait` for instant real-time events when available; otherwise runs a lightweight
-        /// Linux-side polling loop (avoiding repeated wsl.exe process spawning and 9P I/O).
+        /// Builds a self-terminating POSIX sh watcher script for a WSL repository.
+        /// Uses `inotifywait` for instant real-time events when available (otherwise a lightweight polling loop),
+        /// and monitors stdin EOF via a POSIX `read` watchdog on fd 3 so closing the tab, exiting SourceGit,
+        /// or even crashing kills `inotifywait`/polling children inside WSL2 with zero orphans.
         /// </summary>
         public static string BuildWatcherScript(string linuxRoot, string linuxGitDir)
         {
@@ -708,25 +943,47 @@ namespace SourceGit.Native
             var qGitDir = ShellQuote(linuxGitDir);
 
             return
-                $"root={qRoot}; gitdir={qGitDir}; " +
-                "if command -v inotifywait >/dev/null 2>&1; then " +
-                "  if [ \"$root/.git\" = \"$gitdir\" ]; then " +
-                "    exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/\\.git/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\"; " +
+                $"root={qRoot}; gitdir={qGitDir}; child=''; guard=''; " +
+                "cleanup() { " +
+                "  trap - EXIT INT TERM HUP; " +
+                "  [ -n \"$guard\" ] && kill -TERM \"$guard\" 2>/dev/null; " +
+                "  [ -n \"$child\" ] && kill -TERM \"$child\" 2>/dev/null; " +
+                "}; " +
+                "trap 'cleanup; exit 0' INT TERM HUP; " +
+                "trap 'cleanup' EXIT; " +
+                "exec 3<&0; " +
+                "( " +
+                "  exec 3<&-; " +
+                "  if command -v inotifywait >/dev/null 2>&1; then " +
+                "    if [ \"$root/.git\" = \"$gitdir\" ]; then " +
+                "      exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/\\.git/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\"; " +
+                "    else " +
+                "      exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\" \"$gitdir\"; " +
+                "    fi; " +
                 "  else " +
-                "    exec inotifywait -m -r -q -e close_write,create,delete,move --exclude '/(objects|lfs|fsmonitor--daemon)/' --format 'PATH:%w%f' \"$root\" \"$gitdir\"; " +
-                "  fi; " +
-                "else " +
-                "  prev_git=''; prev_wc=''; " +
-                "  while [ -d \"$root\" ]; do " +
-                "    cur_git=$( ( (stat -c '%n:%Y:%s:%i' \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null || ls -ln \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null); " +
-                "      find \"$gitdir/refs\" \"$gitdir/reftable\" \"$gitdir/worktrees\" \"$gitdir/modules\" -maxdepth 3 \\( -name HEAD -o -name ORIG_HEAD -o -type f \\) -exec sh -c 'stat -c \"%n:%Y:%s:%i\" \"$@\" 2>/dev/null || ls -ln \"$@\" 2>/dev/null' _ {{}} + 2>/dev/null | sort) | cksum); " +
-                "    cur_wc=$(git -C \"$root\" --no-optional-locks status --porcelain=v1 -uall 2>/dev/null | cksum); " +
-                "    if [ -n \"$prev_git\" ] && [ \"$cur_git\" != \"$prev_git\" ]; then printf 'POLL:GIT\\n'; fi; " +
-                "    if [ -n \"$prev_wc\" ] && [ \"$cur_wc\" != \"$prev_wc\" ]; then printf 'POLL:WC\\n'; fi; " +
-                "    prev_git=\"$cur_git\"; prev_wc=\"$cur_wc\"; " +
-                "    sleep 2; " +
-                "  done; " +
-                "fi";
+                "    sp=''; " +
+                "    trap '[ -n \"$sp\" ] && kill -TERM \"$sp\" 2>/dev/null; exit 0' INT TERM HUP; " +
+                "    prev_git=''; prev_wc=''; " +
+                "    while [ -d \"$root\" ]; do " +
+                "      cur_git=$( ( (stat -c '%n:%Y:%s:%i' \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null || ls -ln \"$gitdir/HEAD\" \"$gitdir/index\" \"$gitdir/packed-refs\" \"$gitdir/MERGE_HEAD\" \"$gitdir/AUTO_MERGE\" \"$gitdir/BISECT_START\" \"$gitdir/logs/refs/stash\" 2>/dev/null); " +
+                "        find \"$gitdir/refs\" \"$gitdir/reftable\" \"$gitdir/worktrees\" \"$gitdir/modules\" -maxdepth 3 \\( -name HEAD -o -name ORIG_HEAD -o -type f \\) -exec sh -c 'stat -c \"%n:%Y:%s:%i\" \"$@\" 2>/dev/null || ls -ln \"$@\" 2>/dev/null' _ {{}} + 2>/dev/null | sort) | cksum); " +
+                "      cur_wc=$(git -C \"$root\" --no-optional-locks status --porcelain=v1 -uall 2>/dev/null | cksum); " +
+                "      if [ -n \"$prev_git\" ] && [ \"$cur_git\" != \"$prev_git\" ]; then printf 'POLL:GIT\\n'; fi; " +
+                "      if [ -n \"$prev_wc\" ] && [ \"$cur_wc\" != \"$prev_wc\" ]; then printf 'POLL:WC\\n'; fi; " +
+                "      prev_git=\"$cur_git\"; prev_wc=\"$cur_wc\"; " +
+                "      sleep 2 & sp=$!; wait \"$sp\" 2>/dev/null; sp=''; " +
+                "    done; " +
+                "  fi " +
+                ") & " +
+                "child=$!; " +
+                "( " +
+                "  trap 'exit 0' INT TERM HUP; " +
+                "  while IFS= read -r _ <&3; do :; done; " +
+                "  kill -TERM $$ 2>/dev/null " +
+                ") & " +
+                "guard=$!; " +
+                "exec 3<&-; " +
+                "wait \"$child\" 2>/dev/null";
         }
 
         /// <summary>
@@ -1106,6 +1363,8 @@ namespace SourceGit.Native
                 using var proc = Process.Start(start);
                 if (proc == null)
                     return null;
+
+                using var tracking = TrackProcess(proc, null, closeStdInOnStop: false);
 
                 // Close stdin immediately so interactive shells or prompts cannot hang waiting for input.
                 try { proc.StandardInput.Close(); } catch { }

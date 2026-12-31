@@ -68,6 +68,7 @@ namespace SourceGit.Commands
                 })
                 : default;
 
+            Native.WSL.TrackedWslProcess wslTracking = null;
             try
             {
                 await Task.Run(() =>
@@ -82,6 +83,9 @@ namespace SourceGit.Commands
 
                     proc.Start();
                     try { proc.StandardInput.Close(); } catch { }
+
+                    if (string.Equals(startInfo.FileName, "wsl.exe", StringComparison.OrdinalIgnoreCase))
+                        wslTracking = Native.WSL.TrackProcess(proc, WorkingDirectory, closeStdInOnStop: false);
 
                     lock (capturedLock)
                     {
@@ -113,6 +117,7 @@ namespace SourceGit.Commands
                     captured.Process = null;
                 }
 
+                wslTracking?.Dispose();
                 Log?.AppendLine(string.Empty);
                 return false;
             }
@@ -123,6 +128,7 @@ namespace SourceGit.Commands
                     captured.Process = null;
                 }
 
+                wslTracking?.Dispose();
                 if (RaiseError)
                     RaiseException(e.Message);
 
@@ -138,10 +144,14 @@ namespace SourceGit.Commands
             {
                 HandleOutput(e.Message, errs);
             }
-
-            lock (capturedLock)
+            finally
             {
-                captured.Process = null;
+                lock (capturedLock)
+                {
+                    captured.Process = null;
+                }
+
+                wslTracking?.Dispose();
             }
 
             Log?.AppendLine(string.Empty);
@@ -280,6 +290,10 @@ namespace SourceGit.Commands
                 return Result.Failed(e.Message);
             }
 
+            using var wslTracking = string.Equals(startInfo.FileName, "wsl.exe", StringComparison.OrdinalIgnoreCase)
+                ? Native.WSL.TrackProcess(proc, WorkingDirectory, closeStdInOnStop: false)
+                : null;
+
             var stdOutTask = proc.StandardOutput.ReadToEndAsync();
             var stdErrTask = proc.StandardError.ReadToEndAsync();
             Task.WhenAll(stdOutTask, stdErrTask).GetAwaiter().GetResult();
@@ -296,6 +310,7 @@ namespace SourceGit.Commands
         protected async Task<Result> ReadToEndAsync()
         {
             using var proc = new Process();
+            Native.WSL.TrackedWslProcess wslTracking = null;
 
             try
             {
@@ -307,25 +322,36 @@ namespace SourceGit.Commands
                     CancellationToken.ThrowIfCancellationRequested();
                     proc.Start();
                     try { proc.StandardInput.Close(); } catch { }
+
+                    if (string.Equals(startInfo.FileName, "wsl.exe", StringComparison.OrdinalIgnoreCase))
+                        wslTracking = Native.WSL.TrackProcess(proc, WorkingDirectory, closeStdInOnStop: false);
                 }, CancellationToken).ConfigureAwait(false);
             }
             catch (Exception e) when (e is not OperationCanceledException)
             {
+                wslTracking?.Dispose();
                 return Result.Failed(e.Message);
             }
 
-            var stdOutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken);
-            var stdErrTask = proc.StandardError.ReadToEndAsync(CancellationToken);
-            var waitForExitTask = proc.WaitForExitAsync(CancellationToken);
-
-            await Task.WhenAll(stdOutTask, stdErrTask, waitForExitTask).ConfigureAwait(false);
-
-            return new Result
+            try
             {
-                IsSuccess = proc.ExitCode == 0,
-                StdOut = await stdOutTask.ConfigureAwait(false),
-                StdErr = Native.WSL.DecodeWslErrorOutput(await stdErrTask.ConfigureAwait(false)),
-            };
+                var stdOutTask = proc.StandardOutput.ReadToEndAsync(CancellationToken);
+                var stdErrTask = proc.StandardError.ReadToEndAsync(CancellationToken);
+                var waitForExitTask = proc.WaitForExitAsync(CancellationToken);
+
+                await Task.WhenAll(stdOutTask, stdErrTask, waitForExitTask).ConfigureAwait(false);
+
+                return new Result
+                {
+                    IsSuccess = proc.ExitCode == 0,
+                    StdOut = await stdOutTask.ConfigureAwait(false),
+                    StdErr = Native.WSL.DecodeWslErrorOutput(await stdErrTask.ConfigureAwait(false)),
+                };
+            }
+            finally
+            {
+                wslTracking?.Dispose();
+            }
         }
 
         protected ProcessStartInfo CreateGitStartInfo(bool redirect)

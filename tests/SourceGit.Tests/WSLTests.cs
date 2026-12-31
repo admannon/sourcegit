@@ -409,5 +409,128 @@ namespace SourceGit.Tests
             Assert.NotNull(parsed);
             Assert.Contains("/usr/bin", parsed);
         }
+
+        [Theory]
+        [InlineData(@"\\wsl.localhost\Ubuntu\home\user\repo", @"\\wsl.localhost\Ubuntu\home\user\repo", true)]
+        [InlineData(@"\\wsl.localhost\Ubuntu\home\user\repo\sub", @"\\wsl.localhost\Ubuntu\home\user\repo", true)]
+        [InlineData("//wsl.localhost/Ubuntu/home/user/repo/sub/", @"\\wsl.localhost\Ubuntu\home\user\repo\", true)]
+        [InlineData(@"\\wsl.localhost\Ubuntu\home\user\repo2", @"\\wsl.localhost\Ubuntu\home\user\repo", false)]
+        [InlineData("/tmp/other", "/tmp/repo", false)]
+        [InlineData("", "/tmp/repo", false)]
+        public void IsPathUnderDirectory_HandlesExactAndNestedPaths(string candidate, string dir, bool expected)
+        {
+            Assert.Equal(expected, WSL.IsPathUnderDirectory(candidate, dir));
+        }
+
+        [Fact]
+        public void BuildWatcherScript_ExitsAndKillsChildOnStdInEof()
+        {
+            if (OperatingSystem.IsWindows())
+                return;
+
+            var tempRoot = Path.Combine(Path.GetTempPath(), $"sg-wsl-watch-{Guid.NewGuid():N}");
+            var fakeBin = Path.Combine(tempRoot, "bin");
+            var fakeInotify = Path.Combine(fakeBin, "inotifywait");
+            var pidFile = Path.Combine(tempRoot, "child.pid");
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tempRoot, ".git"));
+                Directory.CreateDirectory(fakeBin);
+                File.WriteAllText(fakeInotify, $"#!/bin/sh\necho $$ > '{pidFile}'\necho READY\nexec sleep 60\n");
+                File.SetUnixFileMode(fakeInotify,
+                    UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+
+                var script = WSL.BuildWatcherScript(tempRoot, Path.Combine(tempRoot, ".git"));
+                var start = new ProcessStartInfo("sh")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                start.ArgumentList.Add("-c");
+                start.ArgumentList.Add(script);
+                start.Environment["PATH"] = $"{fakeBin}:{Environment.GetEnvironmentVariable("PATH")}";
+
+                using var proc = Process.Start(start)!;
+                var readyLine = proc.StandardOutput.ReadLine();
+                Assert.Equal("READY", readyLine);
+                Assert.False(proc.HasExited);
+
+                var childPid = int.Parse(File.ReadAllText(pidFile).Trim());
+
+                // Closing stdin must trigger the POSIX fd 3 watchdog and terminate both sh and inotifywait.
+                proc.StandardInput.Close();
+                Assert.True(proc.WaitForExit(3000), "Watcher script did not exit promptly after stdin EOF.");
+
+                var deadline = DateTime.UtcNow.AddSeconds(2);
+                var childGone = false;
+                while (DateTime.UtcNow < deadline)
+                {
+                    try
+                    {
+                        using var childProc = Process.GetProcessById(childPid);
+                        if (childProc.HasExited)
+                        {
+                            childGone = true;
+                            break;
+                        }
+                    }
+                    catch (ArgumentException)
+                    {
+                        childGone = true;
+                        break;
+                    }
+
+                    System.Threading.Thread.Sleep(50);
+                }
+
+                Assert.True(childGone, $"Child inotifywait PID {childPid} was left orphaned after stdin EOF.");
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                    Directory.Delete(tempRoot, true);
+            }
+        }
+
+        [Fact]
+        public void TrackProcess_TerminateProcessesForPath_OnlyKillsMatchingRepo()
+        {
+            var repoA = $"/tmp/sg-track-a-{Guid.NewGuid():N}";
+            var repoB = $"/tmp/sg-track-b-{Guid.NewGuid():N}";
+
+            static Process StartSleep()
+            {
+                var start = new ProcessStartInfo("sh")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardInput = true,
+                };
+                start.ArgumentList.Add("-c");
+                start.ArgumentList.Add("sleep 60");
+                return Process.Start(start)!;
+            }
+
+            using var procA = StartSleep();
+            using var procB = StartSleep();
+            using var trackA = WSL.TrackProcess(procA, $"{repoA}/subdir", closeStdInOnStop: true);
+            using var trackB = WSL.TrackProcess(procB, repoB, closeStdInOnStop: true);
+
+            try
+            {
+                WSL.TerminateProcessesForPath(repoA, graceMs: 100);
+                Assert.True(procA.WaitForExit(3000), "Process for closed repoA was not terminated.");
+                Assert.False(procB.HasExited, "Process for unrelated repoB should remain running.");
+
+                WSL.TerminateAllProcesses(graceMs: 100);
+                Assert.True(procB.WaitForExit(3000), "Process for repoB was not terminated on TerminateAllProcesses.");
+            }
+            finally
+            {
+                try { if (!procA.HasExited) procA.Kill(true); } catch { }
+                try { if (!procB.HasExited) procB.Kill(true); } catch { }
+            }
+        }
     }
 }

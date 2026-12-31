@@ -604,6 +604,7 @@ namespace SourceGit.ViewModels
                 _cancellationRefreshStashes.Cancel();
 
             _watcher?.Dispose();
+            Native.WSL.TerminateProcessesForPath(FullPath);
             _autoFetchTimer.Dispose();
         }
 

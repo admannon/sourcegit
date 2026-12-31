@@ -524,8 +524,11 @@ namespace SourceGit
                 };
             }
 
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => Native.WSL.TerminateAllProcesses(graceMs: 500);
+
             desktop.Exit += (_, _) =>
             {
+                Native.WSL.TerminateAllProcesses(graceMs: 800);
                 _ipcChannel?.Dispose();
                 _ipcChannel = null;
             };
