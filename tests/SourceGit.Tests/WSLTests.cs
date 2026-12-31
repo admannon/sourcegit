@@ -307,5 +307,107 @@ namespace SourceGit.Tests
             var merged = WSL.BuildWslEnvValue("TERM:EDITOR/u", "LANG", "LC_ALL", "TERM");
             Assert.Equal("TERM:EDITOR/u:LANG:LC_ALL", merged);
         }
+
+        [Fact]
+        public void BuildWslProcessArgs_PrependsEnvPathWhenProvided()
+        {
+            var args = WSL.BuildWslProcessArgs(
+                "Ubuntu-24.04",
+                "/home/user/my repo",
+                "/usr/bin/git",
+                ["commit", "-m", "msg"],
+                "/home/user/.nvm/versions/node/v22/bin:/usr/bin:/bin");
+
+            Assert.Equal(
+                ["-d", "Ubuntu-24.04", "--cd", "/home/user/my repo", "--exec", "env", "PATH=/home/user/.nvm/versions/node/v22/bin:/usr/bin:/bin", "/usr/bin/git", "commit", "-m", "msg"],
+                args);
+        }
+
+        [Theory]
+        [InlineData("commit -m \"msg\"", true)]
+        [InlineData("commit --no-verify -m \"msg\"", true)]
+        [InlineData("push origin main", true)]
+        [InlineData("pull --rebase", true)]
+        [InlineData("merge feature/x", true)]
+        [InlineData("rebase main", true)]
+        [InlineData("cherry-pick abc123", true)]
+        [InlineData("revert abc123", true)]
+        [InlineData("checkout main", true)]
+        [InlineData("switch -c feat", true)]
+        [InlineData("worktree add ../wt", true)]
+        [InlineData("clone https://example.com/repo.git", true)]
+        [InlineData("am patch.mbox", true)]
+        [InlineData("flow feature finish test", true)]
+        [InlineData("submodule update --init", true)]
+        [InlineData("lfs pull", true)]
+        [InlineData("-c core.quotepath=off commit -m \"msg\"", true)]
+        [InlineData("--no-pager -C \"/home/user/my repo\" push", true)]
+        [InlineData("status --short", false)]
+        [InlineData("log -n 100", false)]
+        [InlineData("diff HEAD", false)]
+        [InlineData("show HEAD:README.md", false)]
+        [InlineData("add .", false)]
+        [InlineData("rev-parse --show-toplevel", false)]
+        [InlineData("config --list", false)]
+        [InlineData("remote -v", false)]
+        [InlineData("branch -a", false)]
+        [InlineData("tag -l", false)]
+        [InlineData("stash list", false)]
+        [InlineData("reset --hard HEAD", false)]
+        [InlineData("", false)]
+        public void MayRunGitHooks_MatchesHookCapableCommands(string args, bool expected)
+        {
+            Assert.Equal(expected, WSL.MayRunGitHooks(args));
+        }
+
+        [Fact]
+        public void ParseShellPathProbeOutput_ExtractsPathBetweenMarkers()
+        {
+            var noisy = "Welcome to Ubuntu!\n\u001b[32mbanner\u001b[0m\n__SG_PATH_START__/home/u/.nvm/bin:/usr/bin:/bin:/mnt/c/Program Files/Git/cmd__SG_PATH_END__\nbye\n";
+            Assert.Equal("/home/u/.nvm/bin:/usr/bin:/bin:/mnt/c/Program Files/Git/cmd", WSL.ParseShellPathProbeOutput(noisy));
+
+            Assert.Null(WSL.ParseShellPathProbeOutput("no markers here"));
+            Assert.Null(WSL.ParseShellPathProbeOutput("__SG_PATH_START__relative:only__SG_PATH_END__"));
+            Assert.Null(WSL.ParseShellPathProbeOutput("__SG_PATH_START__/usr/bin\n/bin__SG_PATH_END__"));
+            Assert.Null(WSL.ParseShellPathProbeOutput(""));
+        }
+
+        [Fact]
+        public void BuildShellPathProbeScript_RunsInPortableShAndReturnsPath()
+        {
+            foreach (var interactive in new[] { true, false })
+            {
+                var syntaxCheck = new ProcessStartInfo("sh")
+                {
+                    UseShellExecute = false,
+                    RedirectStandardError = true,
+                };
+                syntaxCheck.ArgumentList.Add("-n");
+                syntaxCheck.ArgumentList.Add("-c");
+                syntaxCheck.ArgumentList.Add(WSL.BuildShellPathProbeScript(interactive));
+                using var checkProc = Process.Start(syntaxCheck)!;
+                var syntaxErr = checkProc.StandardError.ReadToEnd();
+                checkProc.WaitForExit();
+                Assert.True(checkProc.ExitCode == 0, syntaxErr);
+            }
+
+            var start = new ProcessStartInfo("sh")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+            };
+            start.ArgumentList.Add("-c");
+            start.ArgumentList.Add(WSL.BuildShellPathProbeScript(interactive: false));
+            start.Environment["SHELL"] = "/bin/sh";
+
+            using var proc = Process.Start(start)!;
+            var stdout = proc.StandardOutput.ReadToEnd();
+            proc.WaitForExit();
+
+            var parsed = WSL.ParseShellPathProbeOutput(stdout);
+            Assert.NotNull(parsed);
+            Assert.Contains("/usr/bin", parsed);
+        }
     }
 }

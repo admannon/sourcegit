@@ -333,6 +333,7 @@ namespace SourceGit.Commands
             var target = ResolveTarget();
             var useWSL = target.UseWsl && OperatingSystem.IsWindows();
             var isRemote = useWSL && Native.WSL.IsRemoteGitCommand(Args);
+            var mayRunHooks = useWSL && Native.WSL.MayRunGitHooks(Args);
             var useSetSid = !useWSL && CancellationToken.CanBeCanceled && Native.OS.SupportSetSid();
             var selfExecFile = Environment.ProcessPath;
             var builder = new StringBuilder(2048);
@@ -394,7 +395,8 @@ namespace SourceGit.Commands
                     ? null
                     : Native.WSL.ConvertWindowsPathToWSL(WorkingDirectory, target.Distro);
                 var parsedArgs = Native.WSL.SplitCommandLineArgs(builder.ToString());
-                var argv = Native.WSL.BuildWslProcessArgs(target.Distro, linuxWorkingDir, target.GitPath, parsedArgs);
+                var linuxEnvPath = mayRunHooks ? Native.WSL.GetShellPath(target.Distro) : null;
+                var argv = Native.WSL.BuildWslProcessArgs(target.Distro, linuxWorkingDir, target.GitPath, parsedArgs, linuxEnvPath);
 
                 start.FileName = "wsl.exe";
                 foreach (var a in argv)

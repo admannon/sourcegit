@@ -28,12 +28,13 @@ namespace SourceGit.Native
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _sshAuthSockCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<bool>> _credentialHelperCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _gcmPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly ConcurrentDictionary<string, CachedProbe<string>> _shellPathCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(10);
 
         private static object GetDistroLock(string key) => _distroLocks.GetOrAdd(key, static _ => new object());
 
         /// <summary>
-        /// Clears all cached WSL availability, distro, git path, mount root, SSH agent, and credential helper probes.
+        /// Clears all cached WSL availability, distro, git path, mount root, SSH agent, credential helper, and shell PATH probes.
         /// </summary>
         public static void ResetCaches()
         {
@@ -47,6 +48,7 @@ namespace SourceGit.Native
             _sshAuthSockCache.Clear();
             _credentialHelperCache.Clear();
             _gcmPathCache.Clear();
+            _shellPathCache.Clear();
         }
 
         /// <summary>
@@ -420,9 +422,9 @@ namespace SourceGit.Native
         }
 
         /// <summary>
-        /// Builds the argument list for `wsl.exe [-d &lt;distro&gt;] [--cd &lt;linuxWorkDir&gt;] --exec &lt;linuxGitPath&gt; &lt;gitArgs...&gt;`.
+        /// Builds the argument list for `wsl.exe [-d &lt;distro&gt;] [--cd &lt;linuxWorkDir&gt;] --exec [env PATH=&lt;linuxEnvPath&gt;] &lt;linuxGitPath&gt; &lt;gitArgs...&gt;`.
         /// </summary>
-        public static List<string> BuildWslProcessArgs(string distro, string linuxWorkDir, string linuxGitPath, IEnumerable<string> gitArgs)
+        public static List<string> BuildWslProcessArgs(string distro, string linuxWorkDir, string linuxGitPath, IEnumerable<string> gitArgs, string linuxEnvPath = null)
         {
             var argv = new List<string>();
             if (!string.IsNullOrWhiteSpace(distro))
@@ -438,6 +440,12 @@ namespace SourceGit.Native
             }
 
             argv.Add("--exec");
+            if (!string.IsNullOrWhiteSpace(linuxEnvPath))
+            {
+                argv.Add("env");
+                argv.Add($"PATH={linuxEnvPath}");
+            }
+
             argv.Add(string.IsNullOrWhiteSpace(linuxGitPath) ? "git" : linuxGitPath);
 
             if (gitArgs != null)
@@ -486,12 +494,10 @@ namespace SourceGit.Native
             return false;
         }
 
-        /// <summary>
-        /// Determines whether a git command argument string may contact a remote (requiring SSH agent / credential helper).
-        /// Skipping auth probes for local commands (status, log, diff, commit, etc.) prevents unnecessary WSL process churn.
-        /// </summary>
-        public static bool IsRemoteGitCommand(string args)
+        private static bool ExtractGitSubcommand(string args, out string subcommand, out string nextArg)
         {
+            subcommand = null;
+            nextArg = null;
             if (string.IsNullOrWhiteSpace(args))
                 return false;
 
@@ -499,7 +505,8 @@ namespace SourceGit.Native
             for (var i = 0; i < tokens.Count; i++)
             {
                 var token = tokens[i];
-                if (token == "-c" || token == "-C" || token == "--git-dir" || token == "--work-tree" || token == "--namespace")
+                if (token == "-c" || token == "-C" || token == "--git-dir" || token == "--work-tree" ||
+                    token == "--namespace" || token == "--super-prefix" || token == "--config-env" || token == "--exec-path")
                 {
                     i++;
                     continue;
@@ -508,25 +515,115 @@ namespace SourceGit.Native
                 if (token.StartsWith('-'))
                     continue;
 
-                if (token.Equals("fetch", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("pull", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("push", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("clone", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("ls-remote", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("submodule", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("lfs", StringComparison.OrdinalIgnoreCase) ||
-                    token.Equals("send-email", StringComparison.OrdinalIgnoreCase))
-                    return true;
-
-                if (token.Equals("remote", StringComparison.OrdinalIgnoreCase) &&
-                    i + 1 < tokens.Count &&
-                    tokens[i + 1].Equals("update", StringComparison.OrdinalIgnoreCase))
-                    return true;
-
-                return false;
+                subcommand = token;
+                if (i + 1 < tokens.Count)
+                    nextArg = tokens[i + 1];
+                return true;
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Determines whether a git command argument string may contact a remote (requiring SSH agent / credential helper).
+        /// Skipping auth probes for local commands (status, log, diff, commit, etc.) prevents unnecessary WSL process churn.
+        /// </summary>
+        public static bool IsRemoteGitCommand(string args)
+        {
+            if (!ExtractGitSubcommand(args, out var token, out var nextArg))
+                return false;
+
+            if (token.Equals("fetch", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("pull", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("push", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("clone", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("ls-remote", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("submodule", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("lfs", StringComparison.OrdinalIgnoreCase) ||
+                token.Equals("send-email", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            if (token.Equals("remote", StringComparison.OrdinalIgnoreCase) &&
+                nextArg != null &&
+                nextArg.Equals("update", StringComparison.OrdinalIgnoreCase))
+                return true;
+
+            return false;
+        }
+
+        /// <summary>
+        /// Determines whether a git command argument string can invoke client-side hooks (e.g. Husky, pre-commit, lefthook)
+        /// that may rely on tools added to PATH in WSL shell profiles (`nvm`, `fnm`, `volta`, `mise`, `asdf`, `~/.local/bin`).
+        /// </summary>
+        public static bool MayRunGitHooks(string args)
+        {
+            if (!ExtractGitSubcommand(args, out var token, out _))
+                return false;
+
+            return token.Equals("commit", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("push", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("pull", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("merge", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("rebase", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("cherry-pick", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("revert", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("checkout", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("switch", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("worktree", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("clone", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("am", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("gc", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("maintenance", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("send-email", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("flow", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("submodule", StringComparison.OrdinalIgnoreCase) ||
+                   token.Equals("lfs", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private const string ShellPathMarkerStart = "__SG_PATH_START__";
+        private const string ShellPathMarkerEnd = "__SG_PATH_END__";
+
+        /// <summary>
+        /// Builds a portable shell snippet that resolves the user's login (and optionally interactive) shell PATH,
+        /// wrapped in sentinel markers so banners/MOTD text cannot corrupt the result.
+        /// </summary>
+        public static string BuildShellPathProbeScript(bool interactive)
+        {
+            var flags = interactive ? "-lic" : "-lc";
+            return
+                "s=\"${SHELL:-/bin/sh}\"; " +
+                "[ -x \"$s\" ] || s=/bin/sh; " +
+                "case \"$s\" in " +
+                $"*/fish) TERM=dumb \"$s\" {flags} 'printf \"\\n{ShellPathMarkerStart}%s{ShellPathMarkerEnd}\\n\" (string join : $PATH)' </dev/null 2>/dev/null ;; " +
+                $"*) TERM=dumb \"$s\" {flags} 'printf \"\\n{ShellPathMarkerStart}%s{ShellPathMarkerEnd}\\n\" \"$PATH\"' </dev/null 2>/dev/null ;; " +
+                "esac";
+        }
+
+        /// <summary>
+        /// Extracts and validates the PATH emitted by <see cref="BuildShellPathProbeScript"/>.
+        /// </summary>
+        public static string ParseShellPathProbeOutput(string output)
+        {
+            if (string.IsNullOrEmpty(output))
+                return null;
+
+            var startIdx = output.LastIndexOf(ShellPathMarkerStart, StringComparison.Ordinal);
+            if (startIdx < 0)
+                return null;
+
+            var valueStart = startIdx + ShellPathMarkerStart.Length;
+            var endIdx = output.IndexOf(ShellPathMarkerEnd, valueStart, StringComparison.Ordinal);
+            if (endIdx < 0)
+                return null;
+
+            var path = output[valueStart..endIdx].Trim('\r', '\n');
+            if (string.IsNullOrWhiteSpace(path) || !path.Contains('/'))
+                return null;
+
+            if (path.IndexOfAny(['\0', '\r', '\n']) >= 0)
+                return null;
+
+            return path;
         }
 
         /// <summary>
@@ -791,6 +888,47 @@ namespace SourceGit.Native
 
                 _sshAuthSockCache[key] = new CachedProbe<string>(sock != null, sock, DateTime.UtcNow);
                 return sock;
+            }
+        }
+
+        /// <summary>
+        /// Probes once (cached, single-flight) for the WSL user's login/interactive shell PATH
+        /// so client-side git hooks can find tools configured in shell profiles (`nvm`, `fnm`, `volta`, `mise`, `asdf`, etc.).
+        /// </summary>
+        [SupportedOSPlatform("windows")]
+        public static string GetShellPath(string distro)
+        {
+            if (!IsAvailable)
+                return null;
+
+            var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
+            var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
+            if (_shellPathCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Found ? cached.Value : null;
+
+            lock (GetDistroLock("path:" + key))
+            {
+                if (_shellPathCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                    return cached.Found ? cached.Value : null;
+
+                // Try login+interactive (-lic) first so both ~/.profile and ~/.bashrc (~/.zshrc) are loaded (e.g. nvm/fnm/volta).
+                // Parse markers regardless of exit code because user rc files can legitimately return non-zero on their last command.
+                var interactiveArgv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", BuildShellPathProbeScript(interactive: true)]);
+                var interactiveOutput = ExecuteCapture(null, interactiveArgv, Encoding.UTF8, out _, timeoutMs: 4000);
+                var resolvedPath = ParseShellPathProbeOutput(interactiveOutput);
+
+                if (resolvedPath == null)
+                {
+                    // Fall back to login non-interactive (-lc) if interactive rc timed out or failed.
+                    var loginArgv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", BuildShellPathProbeScript(interactive: false)]);
+                    var loginOutput = ExecuteCapture(null, loginArgv, Encoding.UTF8, out _, timeoutMs: 2500);
+                    resolvedPath = ParseShellPathProbeOutput(loginOutput);
+                }
+
+                _shellPathCache[key] = new CachedProbe<string>(resolvedPath != null, resolvedPath, DateTime.UtcNow);
+                return resolvedPath;
             }
         }
 
