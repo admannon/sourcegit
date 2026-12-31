@@ -271,5 +271,41 @@ namespace SourceGit.Tests
             Assert.True(SafeDirectories.TryGetSafeDirectoryValue(@"\\wsl.localhost\Ubuntu\home\user\my repo", stderr, out var value));
             Assert.Equal("/home/user/my repo", value);
         }
+
+        [Theory]
+        [InlineData("fetch --all", true)]
+        [InlineData("pull --rebase", true)]
+        [InlineData("push origin main", true)]
+        [InlineData("clone https://example.com/repo.git", true)]
+        [InlineData("ls-remote origin", true)]
+        [InlineData("submodule update --init", true)]
+        [InlineData("lfs pull", true)]
+        [InlineData("remote update", true)]
+        [InlineData("-c core.quotepath=off fetch origin", true)]
+        [InlineData("--no-pager -C \"/home/user/my repo\" push", true)]
+        [InlineData("status --short", false)]
+        [InlineData("log -n 100", false)]
+        [InlineData("diff HEAD", false)]
+        [InlineData("show HEAD:README.md", false)]
+        [InlineData("commit -m \"msg\"", false)]
+        [InlineData("add .", false)]
+        [InlineData("rev-parse --show-toplevel", false)]
+        [InlineData("config --list", false)]
+        [InlineData("remote -v", false)]
+        [InlineData("branch -a", false)]
+        [InlineData("tag -l", false)]
+        [InlineData("stash list", false)]
+        [InlineData("", false)]
+        public void IsRemoteGitCommand_FiltersLocalAndRemoteCommands(string args, bool expected)
+        {
+            Assert.Equal(expected, WSL.IsRemoteGitCommand(args));
+        }
+
+        [Fact]
+        public void BuildWslEnvValue_PreservesExistingEntriesAndAddsNew()
+        {
+            var merged = WSL.BuildWslEnvValue("TERM:EDITOR/u", "LANG", "LC_ALL", "TERM");
+            Assert.Equal("TERM:EDITOR/u:LANG:LC_ALL", merged);
+        }
     }
 }

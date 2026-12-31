@@ -46,47 +46,89 @@ namespace SourceGit.Commands
             var errs = new List<string>();
 
             using var proc = new Process();
-            proc.StartInfo = CreateGitStartInfo(true);
-            proc.OutputDataReceived += (_, e) => HandleOutput(Native.WSL.DecodeWslErrorOutput(e.Data), errs);
-            proc.ErrorDataReceived += (_, e) => HandleOutput(Native.WSL.DecodeWslErrorOutput(e.Data), errs);
-
-            var captured = new CapturedProcess() { Process = proc };
+            var captured = new CapturedProcess();
             var capturedLock = new object();
+
+            // Not safe, please only use `CancellationToken` in readonly commands.
+            using var registration = CancellationToken.CanBeCanceled
+                ? CancellationToken.Register(() =>
+                {
+                    lock (capturedLock)
+                    {
+                        try
+                        {
+                            if (captured is { Process: { HasExited: false } })
+                                Native.OS.TerminateProcess(captured.Process);
+                        }
+                        catch
+                        {
+                            // Ignore errors when trying to terminate the process.
+                        }
+                    }
+                })
+                : default;
+
             try
             {
-                proc.Start();
-
-                // Not safe, please only use `CancellationToken` in readonly commands.
-                if (CancellationToken.CanBeCanceled)
+                await Task.Run(() =>
                 {
-                    CancellationToken.Register(() =>
+                    var startInfo = CreateGitStartInfo(true);
+                    startInfo.RedirectStandardInput = true;
+                    proc.StartInfo = startInfo;
+                    proc.OutputDataReceived += (_, e) => HandleOutput(Native.WSL.DecodeWslErrorOutput(e.Data), errs);
+                    proc.ErrorDataReceived += (_, e) => HandleOutput(Native.WSL.DecodeWslErrorOutput(e.Data), errs);
+
+                    CancellationToken.ThrowIfCancellationRequested();
+
+                    proc.Start();
+                    try { proc.StandardInput.Close(); } catch { }
+
+                    lock (capturedLock)
                     {
-                        lock (capturedLock)
+                        captured.Process = proc;
+                        if (CancellationToken.IsCancellationRequested)
                         {
                             try
                             {
-                                if (captured is { Process: { HasExited: false } })
-                                    Native.OS.TerminateProcess(captured.Process);
+                                if (!proc.HasExited)
+                                    Native.OS.TerminateProcess(proc);
                             }
                             catch
                             {
                                 // Ignore errors when trying to terminate the process.
                             }
+
+                            CancellationToken.ThrowIfCancellationRequested();
                         }
-                    });
+                    }
+
+                    proc.BeginOutputReadLine();
+                    proc.BeginErrorReadLine();
+                }, CancellationToken).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (capturedLock)
+                {
+                    captured.Process = null;
                 }
+
+                Log?.AppendLine(string.Empty);
+                return false;
             }
             catch (Exception e)
             {
+                lock (capturedLock)
+                {
+                    captured.Process = null;
+                }
+
                 if (RaiseError)
                     RaiseException(e.Message);
 
                 Log?.AppendLine(string.Empty);
                 return false;
             }
-
-            proc.BeginOutputReadLine();
-            proc.BeginErrorReadLine();
 
             try
             {
@@ -108,7 +150,13 @@ namespace SourceGit.Commands
             {
                 if (RaiseError)
                 {
-                    var errMsg = Native.WSL.DecodeWslErrorOutput(string.Join("\n", errs)).Trim();
+                    string joinedErrs;
+                    lock (errs)
+                    {
+                        joinedErrs = string.Join("\n", errs);
+                    }
+
+                    var errMsg = Native.WSL.DecodeWslErrorOutput(joinedErrs).Trim();
                     if (!string.IsNullOrEmpty(errMsg))
                         RaiseException(errMsg);
                 }
@@ -218,36 +266,50 @@ namespace SourceGit.Commands
         protected Result ReadToEnd()
         {
             using var proc = new Process();
-            proc.StartInfo = CreateGitStartInfo(true);
+            var startInfo = CreateGitStartInfo(true);
+            startInfo.RedirectStandardInput = true;
+            proc.StartInfo = startInfo;
 
             try
             {
                 proc.Start();
+                try { proc.StandardInput.Close(); } catch { }
             }
             catch (Exception e)
             {
                 return Result.Failed(e.Message);
             }
 
-            var rs = new Result() { IsSuccess = true };
-            rs.StdOut = proc.StandardOutput.ReadToEnd();
-            rs.StdErr = Native.WSL.DecodeWslErrorOutput(proc.StandardError.ReadToEnd());
+            var stdOutTask = proc.StandardOutput.ReadToEndAsync();
+            var stdErrTask = proc.StandardError.ReadToEndAsync();
+            Task.WhenAll(stdOutTask, stdErrTask).GetAwaiter().GetResult();
             proc.WaitForExit();
 
-            rs.IsSuccess = proc.ExitCode == 0;
-            return rs;
+            return new Result
+            {
+                IsSuccess = proc.ExitCode == 0,
+                StdOut = stdOutTask.Result,
+                StdErr = Native.WSL.DecodeWslErrorOutput(stdErrTask.Result),
+            };
         }
 
         protected async Task<Result> ReadToEndAsync()
         {
             using var proc = new Process();
-            proc.StartInfo = CreateGitStartInfo(true);
 
             try
             {
-                proc.Start();
+                await Task.Run(() =>
+                {
+                    var startInfo = CreateGitStartInfo(true);
+                    startInfo.RedirectStandardInput = true;
+                    proc.StartInfo = startInfo;
+                    CancellationToken.ThrowIfCancellationRequested();
+                    proc.Start();
+                    try { proc.StandardInput.Close(); } catch { }
+                }, CancellationToken).ConfigureAwait(false);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OperationCanceledException)
             {
                 return Result.Failed(e.Message);
             }
@@ -270,6 +332,7 @@ namespace SourceGit.Commands
         {
             var target = ResolveTarget();
             var useWSL = target.UseWsl && OperatingSystem.IsWindows();
+            var isRemote = useWSL && Native.WSL.IsRemoteGitCommand(Args);
             var useSetSid = !useWSL && CancellationToken.CanBeCanceled && Native.OS.SupportSetSid();
             var selfExecFile = Environment.ProcessPath;
             var builder = new StringBuilder(2048);
@@ -283,7 +346,8 @@ namespace SourceGit.Commands
             {
                 // Preserve the distro's own configured credential.helper if present;
                 // otherwise fall back to Windows Git Credential Manager when installed.
-                if (!Native.WSL.HasConfiguredCredentialHelper(target.Distro, target.GitPath))
+                // Only probe on remote commands so local operations (status/log/diff/commit) never stall.
+                if (isRemote && !Native.WSL.HasConfiguredCredentialHelper(target.Distro, target.GitPath))
                 {
                     var wslGcm = Native.WSL.FindWindowsGcmWslPath(target.Distro);
                     if (!string.IsNullOrEmpty(wslGcm))
@@ -338,7 +402,6 @@ namespace SourceGit.Commands
 
                 var wslEnvEntries = new List<string>
                 {
-                    "SSH_ASKPASS/p",
                     "SSH_ASKPASS_REQUIRE",
                     "SOURCEGIT_LAUNCH_AS_ASKPASS",
                     "SOURCEGIT_WSL_DISTRO",
@@ -347,7 +410,11 @@ namespace SourceGit.Commands
                 };
 
                 // Use WSLENV /p translation for SSH_ASKPASS so custom automount roots are honored.
-                start.Environment["SSH_ASKPASS"] = selfExecFile;
+                if (!string.IsNullOrEmpty(selfExecFile))
+                {
+                    start.Environment["SSH_ASKPASS"] = selfExecFile;
+                    wslEnvEntries.Insert(0, "SSH_ASKPASS/p");
+                }
                 start.Environment["SSH_ASKPASS_REQUIRE"] = "prefer";
                 start.Environment["SOURCEGIT_LAUNCH_AS_ASKPASS"] = "TRUE";
                 start.Environment["SOURCEGIT_WSL_DISTRO"] = target.Distro ?? string.Empty;
@@ -361,12 +428,15 @@ namespace SourceGit.Commands
                     wslEnvEntries.Add("GIT_SSH_COMMAND");
                 }
 
-                // Forward a live ssh-agent socket from interactive shell rc or standard socket paths.
-                var sshAuthSock = Native.WSL.GetSshAuthSock(target.Distro);
-                if (!string.IsNullOrEmpty(sshAuthSock))
+                // Forward a live ssh-agent socket only for remote commands so local commands skip shell probing.
+                if (isRemote)
                 {
-                    start.Environment["SSH_AUTH_SOCK"] = sshAuthSock;
-                    wslEnvEntries.Add("SSH_AUTH_SOCK");
+                    var sshAuthSock = Native.WSL.GetSshAuthSock(target.Distro);
+                    if (!string.IsNullOrEmpty(sshAuthSock))
+                    {
+                        start.Environment["SSH_AUTH_SOCK"] = sshAuthSock;
+                        wslEnvEntries.Add("SSH_AUTH_SOCK");
+                    }
                 }
 
                 // Do NOT forward DISPLAY="required" into WSL: it would overwrite WSLg's DISPLAY=:0.
@@ -380,7 +450,8 @@ namespace SourceGit.Commands
                 start.Arguments = builder.ToString();
 
                 // Force using this app as SSH askpass program
-                start.Environment["SSH_ASKPASS"] = selfExecFile; // Can not use parameter here, because it invoked by SSH with `exec`
+                if (!string.IsNullOrEmpty(selfExecFile))
+                    start.Environment["SSH_ASKPASS"] = selfExecFile; // Can not use parameter here, because it invoked by SSH with `exec`
                 start.Environment["SSH_ASKPASS_REQUIRE"] = "prefer";
                 start.Environment["SOURCEGIT_LAUNCH_AS_ASKPASS"] = "TRUE";
                 if (!OperatingSystem.IsLinux())
@@ -431,7 +502,10 @@ namespace SourceGit.Commands
                     return;
             }
 
-            errs.Add(line);
+            lock (errs)
+            {
+                errs.Add(line);
+            }
         }
 
         private class CapturedProcess

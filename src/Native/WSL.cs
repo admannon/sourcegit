@@ -19,25 +19,34 @@ namespace SourceGit.Native
     {
         public readonly record struct CachedProbe<T>(bool Found, T Value, DateTime CheckedAtUtc);
 
+        private static readonly object _globalProbeLock = new();
         private static bool? _isWSLAvailable = null;
         private static string _defaultDistro = null;
+        private static readonly ConcurrentDictionary<string, object> _distroLocks = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _gitPathCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _mountRootCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<string>> _sshAuthSockCache = new(StringComparer.OrdinalIgnoreCase);
         private static readonly ConcurrentDictionary<string, CachedProbe<bool>> _credentialHelperCache = new(StringComparer.OrdinalIgnoreCase);
-        private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromSeconds(60);
+        private static readonly ConcurrentDictionary<string, CachedProbe<string>> _gcmPathCache = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly TimeSpan NegativeCacheTtl = TimeSpan.FromMinutes(10);
+
+        private static object GetDistroLock(string key) => _distroLocks.GetOrAdd(key, static _ => new object());
 
         /// <summary>
-        /// Clears all cached WSL availability, distro, git path, mount root, and SSH agent probes.
+        /// Clears all cached WSL availability, distro, git path, mount root, SSH agent, and credential helper probes.
         /// </summary>
         public static void ResetCaches()
         {
-            _isWSLAvailable = null;
-            _defaultDistro = null;
+            lock (_globalProbeLock)
+            {
+                _isWSLAvailable = null;
+                _defaultDistro = null;
+            }
             _gitPathCache.Clear();
             _mountRootCache.Clear();
             _sshAuthSockCache.Clear();
             _credentialHelperCache.Clear();
+            _gcmPathCache.Clear();
         }
 
         /// <summary>
@@ -53,8 +62,14 @@ namespace SourceGit.Native
                 if (_isWSLAvailable.HasValue)
                     return _isWSLAvailable.Value;
 
-                _isWSLAvailable = CheckWSLAvailability();
-                return _isWSLAvailable.Value;
+                lock (_globalProbeLock)
+                {
+                    if (_isWSLAvailable.HasValue)
+                        return _isWSLAvailable.Value;
+
+                    _isWSLAvailable = CheckWSLAvailability();
+                    return _isWSLAvailable.Value;
+                }
             }
         }
 
@@ -71,8 +86,14 @@ namespace SourceGit.Native
                 if (_defaultDistro != null)
                     return _defaultDistro;
 
-                _defaultDistro = GetDefaultDistribution();
-                return _defaultDistro;
+                lock (_globalProbeLock)
+                {
+                    if (_defaultDistro != null)
+                        return _defaultDistro;
+
+                    _defaultDistro = GetDefaultDistribution();
+                    return _defaultDistro;
+                }
             }
         }
 
@@ -466,6 +487,49 @@ namespace SourceGit.Native
         }
 
         /// <summary>
+        /// Determines whether a git command argument string may contact a remote (requiring SSH agent / credential helper).
+        /// Skipping auth probes for local commands (status, log, diff, commit, etc.) prevents unnecessary WSL process churn.
+        /// </summary>
+        public static bool IsRemoteGitCommand(string args)
+        {
+            if (string.IsNullOrWhiteSpace(args))
+                return false;
+
+            var tokens = SplitCommandLineArgs(args);
+            for (var i = 0; i < tokens.Count; i++)
+            {
+                var token = tokens[i];
+                if (token == "-c" || token == "-C" || token == "--git-dir" || token == "--work-tree" || token == "--namespace")
+                {
+                    i++;
+                    continue;
+                }
+
+                if (token.StartsWith('-'))
+                    continue;
+
+                if (token.Equals("fetch", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("pull", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("push", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("clone", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("ls-remote", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("submodule", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("lfs", StringComparison.OrdinalIgnoreCase) ||
+                    token.Equals("send-email", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                if (token.Equals("remote", StringComparison.OrdinalIgnoreCase) &&
+                    i + 1 < tokens.Count &&
+                    tokens[i + 1].Equals("update", StringComparison.OrdinalIgnoreCase))
+                    return true;
+
+                return false;
+            }
+
+            return false;
+        }
+
+        /// <summary>
         /// Parses the output of `wsl.exe -l -q` (UTF-16LE decoded) into clean distro names.
         /// </summary>
         public static List<string> ParseDistroListOutput(string output)
@@ -591,24 +655,30 @@ namespace SourceGit.Native
         public static string GetMountRoot(string distro)
         {
             var key = string.IsNullOrWhiteSpace(distro) ? "__default__" : distro;
-            if (_mountRootCache.TryGetValue(key, out var cached))
-            {
-                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
-                    return cached.Value;
-            }
+            if (_mountRootCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Value;
 
             if (!IsAvailable)
                 return "/mnt/";
 
-            var argv = BuildWslProcessArgs(distro, null, "cat", ["/etc/wsl.conf"]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
-            var root = exitCode == 0 ? ParseAutomountRoot(output) : "/mnt/";
-            _mountRootCache[key] = new CachedProbe<string>(exitCode == 0, root, DateTime.UtcNow);
-            return root;
+            lock (GetDistroLock("mount:" + key))
+            {
+                if (_mountRootCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                    return cached.Value;
+
+                var argv = BuildWslProcessArgs(distro, null, "cat", ["/etc/wsl.conf"]);
+                var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 3000);
+                var root = exitCode == 0 ? ParseAutomountRoot(output) : "/mnt/";
+                // Cache successful reads permanently; cache missing /etc/wsl.conf (exit 1) for NegativeCacheTtl too.
+                _mountRootCache[key] = new CachedProbe<string>(exitCode == 0 || exitCode == 1, root, DateTime.UtcNow);
+                return root;
+            }
         }
 
         /// <summary>
-        /// Find git executable in the specified WSL distribution (cached).
+        /// Find git executable in the specified WSL distribution (cached, single-flight).
         /// Returns null if git is not installed in that distro.
         /// </summary>
         [SupportedOSPlatform("windows")]
@@ -619,23 +689,28 @@ namespace SourceGit.Native
 
             var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
             var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
-            if (_gitPathCache.TryGetValue(key, out var cached))
+            if (_gitPathCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Found ? cached.Value : null;
+
+            lock (GetDistroLock("git:" + key))
             {
-                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                if (_gitPathCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
                     return cached.Found ? cached.Value : null;
-            }
 
-            var argv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", "command -v git"]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
-            var path = exitCode == 0 ? output?.Trim() : null;
-            if (!string.IsNullOrEmpty(path) && path.StartsWith('/'))
-            {
-                _gitPathCache[key] = new CachedProbe<string>(true, path, DateTime.UtcNow);
-                return path;
-            }
+                var argv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", "command -v git"]);
+                var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
+                var path = exitCode == 0 ? output?.Trim() : null;
+                if (!string.IsNullOrEmpty(path) && path.StartsWith('/'))
+                {
+                    _gitPathCache[key] = new CachedProbe<string>(true, path, DateTime.UtcNow);
+                    return path;
+                }
 
-            _gitPathCache[key] = new CachedProbe<string>(false, null, DateTime.UtcNow);
-            return null;
+                _gitPathCache[key] = new CachedProbe<string>(false, null, DateTime.UtcNow);
+                return null;
+            }
         }
 
         /// <summary>
@@ -649,7 +724,7 @@ namespace SourceGit.Native
 
             var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
             var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["--version"]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
             return exitCode == 0 && !string.IsNullOrWhiteSpace(output) ? output.Trim() : null;
         }
 
@@ -664,13 +739,14 @@ namespace SourceGit.Native
 
             var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
             var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["flow", "version"]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 8000);
+            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
             return exitCode == 0 && !string.IsNullOrWhiteSpace(output) ? output.Trim() : null;
         }
 
         /// <summary>
-        /// Probes once (cached) for a live SSH_AUTH_SOCK inside the WSL distro, checking interactive shell rc
-        /// and common agent socket paths.
+        /// Probes once (cached, single-flight) for a live SSH_AUTH_SOCK inside the WSL distro.
+        /// Checks inherited env and standard socket paths first (non-interactive, fast),
+        /// then falls back to a short-timeout interactive shell probe with stdin closed.
         /// </summary>
         [SupportedOSPlatform("windows")]
         public static string GetSshAuthSock(string distro)
@@ -680,30 +756,46 @@ namespace SourceGit.Native
 
             var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
             var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
-            if (_sshAuthSockCache.TryGetValue(key, out var cached))
+            if (_sshAuthSockCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Found ? cached.Value : null;
+
+            lock (GetDistroLock("ssh:" + key))
             {
-                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
+                if (_sshAuthSockCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
                     return cached.Found ? cached.Value : null;
+
+                // Fast non-interactive check first (avoids running oh-my-zsh/nvm/conda/etc.).
+                const string fastProbe =
+                    "if [ -n \"$SSH_AUTH_SOCK\" ] && [ -S \"$SSH_AUTH_SOCK\" ]; then printf '%s\\n' \"$SSH_AUTH_SOCK\"; exit 0; fi; " +
+                    "uid=$(id -u); " +
+                    "for c in \"${XDG_RUNTIME_DIR:-/run/user/$uid}/ssh-agent.socket\" \"/run/user/$uid/keyring/ssh\" \"/run/user/$uid/gnupg/S.gpg-agent.ssh\"; do " +
+                    "  if [ -S \"$c\" ]; then printf '%s\\n' \"$c\"; exit 0; fi; " +
+                    "done; exit 1";
+
+                var fastArgv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", fastProbe]);
+                var fastOutput = ExecuteCapture(null, fastArgv, Encoding.UTF8, out var fastExit, timeoutMs: 2500);
+                var sock = fastExit == 0 ? ParseSshAuthSockProbeOutput(fastOutput) : null;
+
+                if (sock == null)
+                {
+                    const string rcProbe =
+                        "s=$(TERM=dumb ${SHELL:-/bin/sh} -ic 'printf %s \"$SSH_AUTH_SOCK\"' </dev/null 2>/dev/null); " +
+                        "if [ -n \"$s\" ] && [ -S \"$s\" ]; then printf '%s\\n' \"$s\"; exit 0; fi; exit 1";
+
+                    var rcArgv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", rcProbe]);
+                    var rcOutput = ExecuteCapture(null, rcArgv, Encoding.UTF8, out var rcExit, timeoutMs: 2000);
+                    sock = rcExit == 0 ? ParseSshAuthSockProbeOutput(rcOutput) : null;
+                }
+
+                _sshAuthSockCache[key] = new CachedProbe<string>(sock != null, sock, DateTime.UtcNow);
+                return sock;
             }
-
-            const string probe =
-                "if [ -n \"$SSH_AUTH_SOCK\" ] && [ -S \"$SSH_AUTH_SOCK\" ]; then printf '%s\\n' \"$SSH_AUTH_SOCK\"; exit 0; fi; " +
-                "s=$(${SHELL:-/bin/sh} -ic 'printf %s \"$SSH_AUTH_SOCK\"' 2>/dev/null); " +
-                "if [ -n \"$s\" ] && [ -S \"$s\" ]; then printf '%s\\n' \"$s\"; exit 0; fi; " +
-                "uid=$(id -u); " +
-                "for c in \"${XDG_RUNTIME_DIR:-/run/user/$uid}/ssh-agent.socket\" \"/run/user/$uid/keyring/ssh\" \"/run/user/$uid/gnupg/S.gpg-agent.ssh\"; do " +
-                "  if [ -S \"$c\" ]; then printf '%s\\n' \"$c\"; exit 0; fi; " +
-                "done; exit 1";
-
-            var argv = BuildWslProcessArgs(useDistro, null, "sh", ["-c", probe]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
-            var sock = exitCode == 0 ? ParseSshAuthSockProbeOutput(output) : null;
-            _sshAuthSockCache[key] = new CachedProbe<string>(sock != null, sock, DateTime.UtcNow);
-            return sock;
         }
 
         /// <summary>
-        /// Checks whether the WSL distro already has a `credential.helper` configured in git.
+        /// Checks whether the WSL distro already has a `credential.helper` configured in git (cached, single-flight).
         /// </summary>
         [SupportedOSPlatform("windows")]
         public static bool HasConfiguredCredentialHelper(string distro, string gitPath = null)
@@ -713,43 +805,65 @@ namespace SourceGit.Native
 
             var useDistro = string.IsNullOrWhiteSpace(distro) ? DefaultDistro : distro;
             var key = string.IsNullOrWhiteSpace(useDistro) ? "__default__" : useDistro;
-            if (_credentialHelperCache.TryGetValue(key, out var cached))
-            {
-                if (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl)
-                    return cached.Value;
-            }
+            if (_credentialHelperCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Value;
 
-            var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["config", "--get", "credential.helper"]);
-            var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 5000);
-            var hasHelper = exitCode == 0 && !string.IsNullOrWhiteSpace(output);
-            _credentialHelperCache[key] = new CachedProbe<bool>(hasHelper, hasHelper, DateTime.UtcNow);
-            return hasHelper;
+            lock (GetDistroLock("cred:" + key))
+            {
+                if (_credentialHelperCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                    return cached.Value;
+
+                var argv = BuildWslProcessArgs(useDistro, null, gitPath ?? "git", ["config", "--get", "credential.helper"]);
+                var output = ExecuteCapture(null, argv, Encoding.UTF8, out var exitCode, timeoutMs: 3000);
+                var hasHelper = exitCode == 0 && !string.IsNullOrWhiteSpace(output);
+                _credentialHelperCache[key] = new CachedProbe<bool>(hasHelper, hasHelper, DateTime.UtcNow);
+                return hasHelper;
+            }
         }
 
         /// <summary>
-        /// Attempts to locate Windows Git Credential Manager and return its WSL Linux path.
+        /// Attempts to locate Windows Git Credential Manager and return its WSL Linux path (cached, single-flight).
         /// </summary>
         [SupportedOSPlatform("windows")]
         public static string FindWindowsGcmWslPath(string distro)
         {
-            var candidates = new List<string>();
-            var hostGit = OS.FindGitExecutable();
-            if (!string.IsNullOrEmpty(hostGit))
+            var key = string.IsNullOrWhiteSpace(distro) ? "__default__" : distro;
+            if (_gcmPathCache.TryGetValue(key, out var cached) &&
+                (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                return cached.Found ? cached.Value : null;
+
+            lock (GetDistroLock("gcm:" + key))
             {
-                var binDir = Path.GetDirectoryName(hostGit);
-                if (!string.IsNullOrEmpty(binDir))
-                    candidates.Add(Path.GetFullPath(Path.Combine(binDir, "..", "mingw64", "bin", "git-credential-manager.exe")));
+                if (_gcmPathCache.TryGetValue(key, out cached) &&
+                    (cached.Found || DateTime.UtcNow - cached.CheckedAtUtc < NegativeCacheTtl))
+                    return cached.Found ? cached.Value : null;
+
+                var candidates = new List<string>();
+                var hostGit = OS.FindGitExecutable();
+                if (!string.IsNullOrEmpty(hostGit))
+                {
+                    var binDir = Path.GetDirectoryName(hostGit);
+                    if (!string.IsNullOrEmpty(binDir))
+                        candidates.Add(Path.GetFullPath(Path.Combine(binDir, "..", "mingw64", "bin", "git-credential-manager.exe")));
+                }
+
+                candidates.Add(@"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe");
+
+                foreach (var candidate in candidates)
+                {
+                    if (File.Exists(candidate))
+                    {
+                        var wslPath = ConvertWindowsPathToWSL(candidate, distro);
+                        _gcmPathCache[key] = new CachedProbe<string>(true, wslPath, DateTime.UtcNow);
+                        return wslPath;
+                    }
+                }
+
+                _gcmPathCache[key] = new CachedProbe<string>(false, null, DateTime.UtcNow);
+                return null;
             }
-
-            candidates.Add(@"C:\Program Files\Git\mingw64\bin\git-credential-manager.exe");
-
-            foreach (var candidate in candidates)
-            {
-                if (File.Exists(candidate))
-                    return ConvertWindowsPathToWSL(candidate, distro);
-            }
-
-            return null;
         }
 
         /// <summary>
@@ -833,6 +947,7 @@ namespace SourceGit.Native
                 FileName = "wsl.exe",
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardInput = true,
                 RedirectStandardOutput = true,
                 RedirectStandardError = true,
                 StandardOutputEncoding = stdoutEncoding ?? Encoding.UTF8,
@@ -854,7 +969,13 @@ namespace SourceGit.Native
                 if (proc == null)
                     return null;
 
+                // Close stdin immediately so interactive shells or prompts cannot hang waiting for input.
+                try { proc.StandardInput.Close(); } catch { }
+
+                // Drain stderr concurrently to avoid classic pipe-buffer deadlocks.
                 var outputTask = proc.StandardOutput.ReadToEndAsync();
+                var errorTask = proc.StandardError.ReadToEndAsync();
+
                 if (!proc.WaitForExit(timeoutMs))
                 {
                     try { proc.Kill(true); } catch { }
@@ -862,7 +983,12 @@ namespace SourceGit.Native
                 }
 
                 exitCode = proc.ExitCode;
-                return outputTask.GetAwaiter().GetResult();
+
+                // Bound stream drain wait in case a grandchild inherited stdout/stderr handles.
+                if (System.Threading.Tasks.Task.WhenAll(outputTask, errorTask).Wait(500))
+                    return outputTask.Result;
+
+                return outputTask.IsCompletedSuccessfully ? outputTask.Result : null;
             }
             catch
             {
